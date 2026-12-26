@@ -1,16 +1,53 @@
 import { useRef, useState } from 'react'
 import { api } from '../api/client'
 import { formatFileSize } from '../utils/format'
-import { extractVideoAssets } from '../utils/videoAnalyzer'
+import { computeBrowserHeadHash, extractVideoAssets } from '../utils/videoAnalyzer'
 import { Icon } from './Icons'
 
 export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
   const inputRef = useRef(null)
   const [dragging, setDragging] = useState(false)
   const [jobs, setJobs] = useState([])
-  const [uploading, setUploading] = useState(false)
+  const [busy, setBusy] = useState(false)
 
-  const enqueueFiles = async (fileList) => {
+  const handleNativePick = async () => {
+    setBusy(true)
+    try {
+      const res = await api.pickNativeVideoFiles({
+        collectionId: activeCollection?.id || '',
+      })
+      if (res.cancelled) return
+
+      const summaryJobs = (res.videos || []).map((v, i) => ({
+        id: `native-${Date.now()}-${i}`,
+        name: v.filename,
+        size: v.fileSize,
+        status: 'done',
+        progress: 100,
+        message: `Đã liên kết trực tiếp tại: ${v.storagePath} (không sao chép)`,
+      }))
+      setJobs((prev) => [...prev, ...summaryJobs])
+      if ((res.added || 0) + (res.upgraded || 0) > 0 || activeCollection) {
+        onCompleted?.()
+      }
+    } catch (err) {
+      setJobs((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          name: 'Hộp thoại chọn tệp',
+          size: 0,
+          status: 'error',
+          progress: 0,
+          message: err.message || 'Không thể mở hộp thoại chọn tệp',
+        },
+      ])
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const enqueueDroppedFiles = async (fileList) => {
     const files = Array.from(fileList || []).filter(
       (f) => f.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv|ogv)$/i.test(f.name),
     )
@@ -19,79 +56,82 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
     const newJobs = files.map((file, i) => ({
       id: `${Date.now()}-${i}-${file.name}`,
       file,
+      name: file.name,
+      size: file.size,
       status: 'queued',
       progress: 0,
-      message: 'Đang chờ...',
+      message: 'Đang định vị tệp gốc trên máy tính...',
     }))
 
     setJobs((prev) => [...prev, ...newJobs])
-    setUploading(true)
+    setBusy(true)
 
-    let uploadedAny = false
+    let changedAny = false
     for (const job of newJobs) {
       const updateJob = (patch) =>
         setJobs((prev) => prev.map((item) => (item.id === job.id ? { ...item, ...patch } : item)))
 
       try {
-        updateJob({ status: 'uploading', progress: 0, message: 'Đang tải video lên máy chủ...' })
-        const result = await api.uploadVideoFile(job.file, {
-          onProgress: (pct) => updateJob({ progress: pct }),
+        const headHash = await computeBrowserHeadHash(job.file)
+        const resolved = await api.resolveLocalVideo({
+          filename: job.file.name,
+          fileSize: job.file.size,
+          headHash,
+          collectionId: activeCollection?.id || '',
         })
 
-        if (activeCollection && result.video?.id) {
-          await api.addVideoToCollection(activeCollection.id, result.video.id).catch(() => {})
-          uploadedAny = true
-        }
-
-        if (result.duplicate) {
+        if (resolved.resolved && resolved.video) {
+          changedAny = true
+          if (!resolved.duplicate) {
+            updateJob({
+              status: 'analyzing',
+              progress: 80,
+              message: `Đã định vị tại ${resolved.linkedPath} — đang tạo ảnh bìa...`,
+            })
+            const assets = await extractVideoAssets(job.file).catch(() => null)
+            if (assets) {
+              await api.saveAssets(resolved.video.id, assets).catch(() => {})
+            }
+          }
           updateJob({
-            status: 'duplicate',
+            status: 'done',
             progress: 100,
-            message: activeCollection
-              ? `Video đã tồn tại — đã gắn vào "${activeCollection.name}"`
-              : 'Video đã tồn tại (bỏ qua trùng lặp)',
+            message: resolved.upgraded
+              ? `Đã chuyển sang liên kết tệp gốc: ${resolved.linkedPath}`
+              : `Liên kết trực tiếp (không sao chép): ${resolved.linkedPath}`,
           })
           continue
         }
 
-        uploadedAny = true
-        updateJob({ status: 'analyzing', progress: 100, message: 'Đang trích xuất ảnh bìa & storyboard...' })
-        try {
-          const assets = await extractVideoAssets(job.file)
-          await api.saveAssets(result.video.id, assets)
-        } catch {
-          // Non-fatal if browser cannot decode exotic codecs
-        }
-
+        // Not found in Downloads/Videos/Desktop/Documents — do NOT silently duplicate gigabytes!
         updateJob({
-          status: 'done',
-          progress: 100,
-          message: activeCollection
-            ? `Đã lưu & thêm vào "${activeCollection.name}"`
-            : 'Đã lưu vào kho Chronotheca',
+          status: 'unmatched',
+          progress: 0,
+          message:
+            'Không tự tìm thấy đường dẫn gốc (nằm ngoài Downloads/Videos/Desktop). Hãy dùng nút "Chọn tệp trực tiếp từ máy" ở trên để liên kết không sao chép.',
         })
       } catch (err) {
-        updateJob({ status: 'error', message: err.message || 'Lỗi tải lên' })
+        updateJob({ status: 'error', message: err.message || 'Lỗi xử lý tệp' })
       }
     }
 
-    setUploading(false)
-    if (uploadedAny) {
+    setBusy(false)
+    if (changedAny) {
       onCompleted?.()
     }
   }
 
   return (
-    <div className="modal-backdrop" onClick={() => !uploading && onClose()}>
+    <div className="modal-backdrop" onClick={() => !busy && onClose()}>
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <header className="modal-header">
           <div>
-            <h2>Tải video lên kho Chronotheca</h2>
+            <h2>Nhập video từ máy tính</h2>
             <p>
-              Hỗ trợ MP4, WebM, MOV, MKV • Tự đoán Loại hình, tạo ảnh bìa &amp; kiểm tra trùng lặp
+              Liên kết trực tiếp tới tệp gốc (Downloads, Videos, ổ D:...) — <strong>không sao chép</strong> vào thư mục data và sửa tên/chi tiết thẳng vào tệp gốc
             </p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} disabled={uploading}>
+          <button type="button" className="icon-btn" onClick={onClose} disabled={busy}>
             <Icon name="close" size={18} />
           </button>
         </header>
@@ -100,11 +140,22 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
           <div className="alert-success" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span className="col-dot" style={{ background: activeCollection.color }} />
             <span>
-              Mọi video tải lên lúc này sẽ tự động được thêm vào bộ sưu tập{' '}
+              Video nhập lúc này sẽ tự động được thêm vào bộ sưu tập{' '}
               <strong>{activeCollection.name}</strong>.
             </span>
           </div>
         )}
+
+        <button
+          type="button"
+          className="btn btn-primary full-width"
+          style={{ height: 46, fontSize: 14 }}
+          onClick={handleNativePick}
+          disabled={busy}
+        >
+          <Icon name="folderOpen" size={18} />
+          {busy ? 'Đang mở hộp thoại chọn tệp...' : 'Chọn tệp video trực tiếp từ máy tính (Khuyên dùng)'}
+        </button>
 
         <div
           className={`dropzone ${dragging ? 'is-dragging' : ''}`}
@@ -116,7 +167,7 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
           onDrop={(e) => {
             e.preventDefault()
             setDragging(false)
-            enqueueFiles(e.dataTransfer.files)
+            enqueueDroppedFiles(e.dataTransfer.files)
           }}
           onClick={() => inputRef.current?.click()}
         >
@@ -127,15 +178,15 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
             multiple
             hidden
             onChange={(e) => {
-              enqueueFiles(e.target.files)
+              enqueueDroppedFiles(e.target.files)
               e.target.value = ''
             }}
           />
           <div className="dropzone-icon">
-            <Icon name="upload" size={28} />
+            <Icon name="upload" size={24} />
           </div>
-          <strong>Kéo thả video vào đây hoặc nhấn để chọn tệp</strong>
-          <span>Lưu bản sao vào kho cục bộ; muốn giữ nguyên tệp gốc không nhân đôi dung lượng hãy dùng Quét thư mục máy</span>
+          <strong>Hoặc kéo thả video từ Downloads / Videos / Desktop vào đây</strong>
+          <span>Hệ thống tự định vị đường dẫn gốc và liên kết trực tiếp — không nhân đôi dung lượng</span>
         </div>
 
         {jobs.length > 0 && (
@@ -143,10 +194,12 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
             {jobs.map((job) => (
               <div key={job.id} className={`upload-job is-${job.status}`}>
                 <div className="upload-job-top">
-                  <span className="upload-job-name" title={job.file.name}>
-                    {job.file.name}
+                  <span className="upload-job-name" title={job.name}>
+                    {job.name}
                   </span>
-                  <span className="upload-job-size">{formatFileSize(job.file.size)}</span>
+                  {job.size > 0 && (
+                    <span className="upload-job-size">{formatFileSize(job.size)}</span>
+                  )}
                 </div>
                 <div className="upload-job-bar">
                   <div className="upload-job-bar-fill" style={{ width: `${job.progress}%` }} />
@@ -158,8 +211,8 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
         )}
 
         <footer className="modal-footer">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={uploading}>
-            {uploading ? 'Đang xử lý...' : 'Đóng'}
+          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+            {busy ? 'Đang xử lý...' : 'Đóng'}
           </button>
         </footer>
       </div>

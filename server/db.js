@@ -171,6 +171,26 @@ if (!videoColumns.has('series_name')) {
   db.exec(`ALTER TABLE videos ADD COLUMN series_name TEXT NOT NULL DEFAULT ''`)
 }
 
+const folderColumns = new Set(
+  db.prepare(`PRAGMA table_info(watch_folders)`).all().map((c) => c.name),
+)
+if (!folderColumns.has('default_collection_id')) {
+  db.exec(`ALTER TABLE watch_folders ADD COLUMN default_collection_id TEXT NOT NULL DEFAULT ''`)
+}
+
+const collectionColumns = new Set(
+  db.prepare(`PRAGMA table_info(collections)`).all().map((c) => c.name),
+)
+if (!collectionColumns.has('cover_video_id')) {
+  db.exec(`ALTER TABLE collections ADD COLUMN cover_video_id TEXT NOT NULL DEFAULT ''`)
+}
+if (!collectionColumns.has('cover_image_file')) {
+  db.exec(`ALTER TABLE collections ADD COLUMN cover_image_file TEXT NOT NULL DEFAULT ''`)
+}
+if (!collectionColumns.has('linked_folder_path')) {
+  db.exec(`ALTER TABLE collections ADD COLUMN linked_folder_path TEXT NOT NULL DEFAULT ''`)
+}
+
 db.exec(`CREATE INDEX IF NOT EXISTS idx_videos_category ON videos(category_id)`)
 
 // Deduplicate any existing duplicate-name collections (case-insensitive) before creating unique index

@@ -9,6 +9,7 @@ export function QuickCollectionPopover({
   collections,
   onClose,
   onChanged,
+  onRequestMove,
   align = 'right',
 }) {
   const ref = useRef(null)
@@ -121,6 +122,14 @@ export function QuickCollectionPopover({
               >
                 <span className="col-dot" style={{ background: col.color }} />
                 <span className="truncate">{col.name}</span>
+                {col.linkedFolderPath && (
+                  <span
+                    className="quick-popover-folder-mark"
+                    title={`Gắn thư mục: ${col.linkedFolderPath}`}
+                  >
+                    <Icon name="folder" size={11} />
+                  </span>
+                )}
                 {checked && (
                   <span className="quick-popover-check">
                     <Icon name="check" size={14} />
@@ -131,6 +140,20 @@ export function QuickCollectionPopover({
           })
         )}
       </div>
+
+      {collections.length > 0 && onRequestMove && (
+        <button
+          type="button"
+          className="quick-popover-move-btn"
+          onClick={() => {
+            onClose()
+            onRequestMove(video)
+          }}
+        >
+          <Icon name="folderOpen" size={13} />
+          <span>Chuyển hẳn sang bộ khác (kèm tệp)...</span>
+        </button>
+      )}
 
       <form className="quick-popover-create" onSubmit={handleQuickCreate}>
         <div className="quick-popover-create-row">

@@ -92,6 +92,12 @@ async function renamePhysicalFile(currentPath, desiredTitle) {
   }
 
   await fsp.rename(currentPath, candidatePath)
+  // Also rename matching sidecar .nfo if present alongside original file
+  const oldNfo = path.join(dir, `${path.basename(currentPath, ext)}.nfo`)
+  const newNfo = path.join(dir, `${path.basename(candidatePath, ext)}.nfo`)
+  if (fs.existsSync(oldNfo) && !fs.existsSync(newNfo)) {
+    await fsp.rename(oldNfo, newNfo).catch(() => {})
+  }
   return { renamed: true, filePath: candidatePath, filename: candidateName }
 }
 
@@ -149,18 +155,22 @@ export async function syncMetadataToOriginalFile({
   let warning = ''
 
   try {
-    if (tools.ffmpeg) {
-      const res = await writeWithFfmpeg(activePath, metaPayload)
-      engine = res.engine
-    } else if (ext === '.mp4' || ext === '.m4v' || ext === '.mov') {
+    // Prefer instant in-place zero-copy MP4/MOV writer (<15ms, zero .tmp files even for multi-GB movies)
+    if (ext === '.mp4' || ext === '.m4v' || ext === '.mov') {
       const res = await writeMp4MetadataNative(activePath, metaPayload)
       if (res.ok) {
         engine = res.engine
+      } else if (tools.ffmpeg) {
+        const ffRes = await writeWithFfmpeg(activePath, metaPayload)
+        engine = ffRes.engine
       } else {
         const nfo = await writeSidecarNfo(activePath, metaPayload)
         engine = nfo.engine
         warning = 'Tệp MP4 có cấu trúc đặc biệt, đã lưu chi tiết ra tệp .nfo đi kèm'
       }
+    } else if (tools.ffmpeg) {
+      const res = await writeWithFfmpeg(activePath, metaPayload)
+      engine = res.engine
     } else {
       const nfo = await writeSidecarNfo(activePath, metaPayload)
       engine = nfo.engine

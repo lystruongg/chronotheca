@@ -8,6 +8,7 @@ import {
   formatResolutionBadge,
 } from '../utils/format'
 import { CollectionTagPopover } from './CollectionTagPopover'
+import { DeleteVideoModal } from './DeleteVideoModal'
 import { Icon } from './Icons'
 import { QuickCategoryPopover } from './QuickCategoryPopover'
 
@@ -67,7 +68,7 @@ export function VideoPlayerModal({
     seriesName: '',
     recordedAt: '',
     writeToFile: true,
-    syncFilename: false,
+    syncFilename: true,
   })
   const [tagInput, setTagInput] = useState('')
   const [showColTagPicker, setShowColTagPicker] = useState(false)
@@ -104,7 +105,7 @@ export function VideoPlayerModal({
           seriesName: video.seriesName || '',
           recordedAt: formatDateInputValue(video.recordedAt),
           writeToFile: true,
-          syncFilename: false,
+          syncFilename: true,
         })
         setActiveSubId(video.subtitles?.[0]?.id || '')
       })
@@ -582,10 +583,13 @@ export function VideoPlayerModal({
     onVideoChanged?.()
   }
 
-  const handleDeleteVideo = async () => {
-    if (!detail) return
-    await api.deleteVideo(detail.id)
-    onVideoDeleted?.(detail.id)
+  const releaseVideoHandle = async () => {
+    if (videoRef.current) {
+      videoRef.current.pause()
+      videoRef.current.removeAttribute('src')
+      videoRef.current.load()
+      await new Promise((r) => setTimeout(r, 150))
+    }
   }
 
   const handleSeekbarClick = (e) => {
@@ -1062,12 +1066,31 @@ export function VideoPlayerModal({
                       <p className="muted-note" style={{ fontSize: 11.5 }}>
                         {detail.sourceType === 'linked' ? (
                           <>
-                            <strong>Tệp gốc liên kết:</strong> <code>{detail.storagePath}</code>
+                            <strong>Tệp gốc liên kết trực tiếp:</strong> <code>{detail.storagePath}</code>
                           </>
                         ) : (
                           <>
-                            <strong>Lưu ý:</strong> Video này được tải lên dạng <em>bản sao</em> tại{' '}
-                            <code>{detail.storagePath}</code> (không tác động tới tệp gốc ở thư mục Downloads của bạn). Để sửa trực tiếp tệp gốc trên máy, hãy thêm video bằng <strong>Quét thư mục máy</strong>.
+                            <strong>Bản sao cũ trong data/:</strong> <code>{detail.storagePath}</code>.{' '}
+                            <button
+                              type="button"
+                              className="inline-col-link"
+                              style={{ fontSize: 11.5 }}
+                              onClick={async () => {
+                                try {
+                                  const res = await api.relinkVideoFile(detail.id)
+                                  if (!res.cancelled && res.video) {
+                                    setDetail(res.video)
+                                    setStreamRevision((r) => r + 1)
+                                    onVideoChanged?.()
+                                    showToast('Đã liên kết tệp gốc & giải phóng bản sao trong data/')
+                                  }
+                                } catch (err) {
+                                  showToast(err.message || 'Không liên kết lại được')
+                                }
+                              }}
+                            >
+                              Trỏ sang tệp gốc trên máy &amp; xóa bản sao →
+                            </button>
                           </>
                         )}
                       </p>
@@ -1571,38 +1594,16 @@ export function VideoPlayerModal({
                   </dl>
 
                   <div className="danger-zone">
-                    {!confirmDelete ? (
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm full-width"
-                        onClick={() => setConfirmDelete(true)}
-                      >
-                        <Icon name="trash" size={14} />{' '}
-                        {detail.sourceType === 'linked'
-                          ? 'Gỡ video khỏi thư viện'
-                          : 'Xóa video vĩnh viễn'}
-                      </button>
-                    ) : (
-                      <div className="confirm-box">
-                        <p>
-                          {detail.sourceType === 'linked'
-                            ? 'Chỉ gỡ khỏi Chronotheca, tệp gốc trên ổ cứng vẫn được giữ nguyên.'
-                            : 'Hành động này sẽ xóa tệp video và tất cả mốc thời gian.'}
-                        </p>
-                        <div className="btn-row">
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => setConfirmDelete(false)}
-                          >
-                            Hủy
-                          </button>
-                          <button type="button" className="btn btn-danger btn-sm" onClick={handleDeleteVideo}>
-                            Xác nhận xóa
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm full-width"
+                      onClick={() => setConfirmDelete(true)}
+                    >
+                      <Icon name="trash" size={14} />{' '}
+                      {detail.sourceType === 'linked'
+                        ? 'Gỡ hoặc xóa tệp gốc...'
+                        : 'Xóa video khỏi kho...'}
+                    </button>
                   </div>
                 </div>
               )}
@@ -1610,6 +1611,17 @@ export function VideoPlayerModal({
           </div>
         )}
       </div>
+      {confirmDelete && detail && (
+        <DeleteVideoModal
+          video={detail}
+          onBeforeDelete={releaseVideoHandle}
+          onClose={() => setConfirmDelete(false)}
+          onDeleted={(ids, msg) => {
+            setConfirmDelete(false)
+            onVideoDeleted?.(ids[0] || detail.id, msg)
+          }}
+        />
+      )}
     </div>
   )
 }

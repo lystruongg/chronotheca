@@ -1,4 +1,23 @@
 /**
+ * Computes a fast SHA-256 hash of the first 64KB of a browser File object (<2ms)
+ * so the backend can verify an exact match on local disk (Downloads/Videos/Desktop)
+ * and link the original file directly without copying.
+ */
+export async function computeBrowserHeadHash(file, byteLimit = 65536) {
+  if (!file || typeof crypto === 'undefined' || !crypto.subtle) return ''
+  try {
+    const slice = file.slice(0, Math.min(byteLimit, file.size))
+    const buffer = await slice.arrayBuffer()
+    const digest = await crypto.subtle.digest('SHA-256', buffer)
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('')
+  } catch {
+    return ''
+  }
+}
+
+/**
  * Extracts duration, resolution, main thumbnail, and storyboard preview frames
  * directly in the browser using HTML5 <video> + <canvas>.
  * Works for both local File objects (before/after upload) and streamed video URLs.

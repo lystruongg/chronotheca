@@ -19,6 +19,11 @@ import {
 import { inferCategoryFromPath, inferSeriesFromFilename } from './categories.js'
 import { syncMetadataToOriginalFile } from './fileSync.js'
 import {
+  isProtectedSystemFolder,
+  moveVideoFileToFolder,
+  renameCollectionFolderOnDisk,
+} from './folderSync.js'
+import {
   computeFastFileHash,
   detectMediaTools,
   generateFfmpegThumbnail,
@@ -30,11 +35,171 @@ import {
   titleFromFilename,
   walkVideoFolder,
 } from './media.js'
+import {
+  defaultMtpLocalDestination,
+  importVideosFromMtpPath,
+  isMtpVirtualPath,
+  listConnectedMtpDevices,
+} from './mtpImporter.js'
+import {
+  openNativeFolderPicker,
+  openNativeVideoFilePicker,
+  resolveLocalFilePath,
+} from './nativePicker.js'
+import { downloadRemoteImage, lookupOnlineMetadata } from './onlineLookup.js'
+import { LiveFolderWatcher } from './folderWatcher.js'
+import { mergeVideoMetadataBeforeDelete, scanLibraryDuplicates } from './duplicates.js'
 import { srtToVtt } from './srtToVtt.js'
 
 const PORT = Number(process.env.PORT || 3456)
 const HOST = process.env.HOST || '127.0.0.1'
 const DIST_DIR = path.resolve(process.cwd(), 'dist')
+
+// Connected Server-Sent Events (SSE) clients for real-time library sync
+const sseClients = new Set()
+
+function broadcastEvent(event) {
+  const line = `data: ${JSON.stringify(event)}\n\n`
+  for (const res of sseClients) {
+    try {
+      res.write(line)
+    } catch {
+      sseClients.delete(res)
+    }
+  }
+}
+
+const liveWatcher = new LiveFolderWatcher({
+  onVideoFileAdded: async (fullPath, { rootFolder, collectionId, relSegments, mode = 'full' }) => {
+    const resolvedFull = path.resolve(fullPath)
+
+    // First, check if this is an OS File Explorer RENAME / MOVE of an already-indexed linked video!
+    // Matches by fast partial SHA-256 hash when the old storage_path no longer exists (or changed case on Windows).
+    try {
+      const existingSamePath = db
+        .prepare(`SELECT id FROM videos WHERE storage_path = ?`)
+        .get(resolvedFull)
+      if (!existingSamePath) {
+        const hash = await computeFastFileHash(resolvedFull)
+        const candidates = db
+          .prepare(`SELECT * FROM videos WHERE file_hash = ? AND source_type = 'linked'`)
+          .all(hash)
+
+        const isOldPathMoved = (oldPath) => {
+          if (!oldPath) return false
+          if (!fs.existsSync(oldPath)) return true
+          if (process.platform === 'win32') {
+            try {
+              const real = fs.realpathSync.native(oldPath)
+              return real !== oldPath && real.toLowerCase() === resolvedFull.toLowerCase()
+            } catch {
+              return false
+            }
+          }
+          return false
+        }
+
+        const newDirLower = path.dirname(resolvedFull).toLowerCase()
+        const movedCandidates = candidates.filter((c) => isOldPathMoved(c.storage_path))
+        const movedCandidate =
+          movedCandidates.find(
+            (c) => path.dirname(c.storage_path).toLowerCase() === newDirLower,
+          ) || movedCandidates[0]
+
+        if (movedCandidate) {
+          const newFilename = path.basename(resolvedFull)
+          const newTitle = titleFromFilename(newFilename)
+          const oldTitle = movedCandidate.title
+          const now = new Date().toISOString()
+          db.prepare(
+            `UPDATE videos SET title = ?, filename = ?, storage_path = ?, updated_at = ? WHERE id = ?`,
+          ).run(newTitle, newFilename, resolvedFull, now, movedCandidate.id)
+          liveWatcher.watchFolder(path.dirname(resolvedFull), { mode: 'rename-only' })
+          broadcastEvent({
+            type: 'video-renamed',
+            videoId: movedCandidate.id,
+            oldTitle,
+            newTitle,
+          })
+          return
+        }
+      }
+    } catch {
+      // Fall through cleanly
+    }
+
+    // Rename-only watchers (parent folders of individually linked files like Downloads) never auto-import unrelated files
+    if (mode === 'rename-only') return
+
+    const result = await indexLocalVideoFile(fullPath, {
+      collectionId: collectionId || '',
+      extraFolderSegments: relSegments,
+    })
+    if (result.status === 'added' && result.video) {
+      db.prepare(
+        `UPDATE watch_folders SET last_scanned_at = ?, video_count = video_count + 1 WHERE folder_path = ?`,
+      ).run(new Date().toISOString(), path.resolve(rootFolder))
+      broadcastEvent({
+        type: 'video-added',
+        title: result.video.title,
+        videoId: result.video.id,
+        folderName: path.basename(rootFolder),
+      })
+    }
+  },
+  onVideoFileRemoved: async (fullPath) => {
+    const existing = db
+      .prepare(`SELECT id, title FROM videos WHERE storage_path = ?`)
+      .get(path.resolve(fullPath))
+    if (existing) {
+      // Wait briefly so if it was an Explorer rename, onVideoFileAdded updates it first!
+      setTimeout(() => {
+        const stillSame = db
+          .prepare(`SELECT id, storage_path FROM videos WHERE id = ?`)
+          .get(existing.id)
+        if (stillSame && stillSame.storage_path === path.resolve(fullPath) && !fs.existsSync(stillSame.storage_path)) {
+          broadcastEvent({
+            type: 'video-missing',
+            title: existing.title,
+            videoId: existing.id,
+          })
+        }
+      }, 1100)
+    }
+  },
+})
+
+function initSavedFolderWatchers() {
+  const folders = db
+    .prepare(`SELECT folder_path, default_collection_id FROM watch_folders`)
+    .all()
+  for (const f of folders) {
+    if (f.folder_path && fs.existsSync(f.folder_path)) {
+      liveWatcher.watchFolder(f.folder_path, {
+        collectionId: f.default_collection_id || '',
+        mode: 'full',
+      })
+      // Auto-backfill linked_folder_path for collections already mapped to a safe watched folder
+      if (f.default_collection_id && !isProtectedSystemFolder(f.folder_path).protected) {
+        db.prepare(
+          `UPDATE collections SET linked_folder_path = ? WHERE id = ? AND (linked_folder_path IS NULL OR linked_folder_path = '')`,
+        ).run(path.resolve(f.folder_path), f.default_collection_id)
+      }
+    }
+  }
+
+  // Also register lightweight rename-only watchers on parent directories of individually linked videos
+  const linkedRows = db
+    .prepare(`SELECT DISTINCT storage_path FROM videos WHERE source_type = 'linked'`)
+    .all()
+  for (const row of linkedRows) {
+    if (!row.storage_path) continue
+    const parentDir = path.dirname(row.storage_path)
+    if (fs.existsSync(parentDir)) {
+      liveWatcher.watchFolder(parentDir, { mode: 'rename-only' })
+    }
+  }
+}
 
 const STATIC_MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -389,10 +554,162 @@ async function handleUploadVideo(req, res, url) {
   })
 }
 
+function getKnownLocalSearchDirs() {
+  const dirs = new Set()
+  const folders = db.prepare(`SELECT folder_path FROM watch_folders`).all()
+  for (const f of folders) {
+    if (f.folder_path) dirs.add(f.folder_path)
+  }
+  const linked = db
+    .prepare(`SELECT DISTINCT storage_path FROM videos WHERE source_type = 'linked'`)
+    .all()
+  for (const row of linked) {
+    if (row.storage_path) dirs.add(path.dirname(row.storage_path))
+  }
+  return Array.from(dirs)
+}
+
+/**
+ * Links a real video file on the user's computer directly into Chronotheca
+ * WITHOUT copying it into data/videos/.
+ */
+async function indexLocalVideoFile(filePath, { collectionId = '', extraFolderSegments = [] } = {}) {
+  const resolvedPath = path.resolve(filePath)
+  let stat
+  try {
+    stat = await fsp.stat(resolvedPath)
+    if (!stat.isFile() || stat.size === 0) {
+      return { status: 'invalid' }
+    }
+  } catch {
+    return { status: 'missing' }
+  }
+
+  const now = new Date().toISOString()
+  const linkCollection = (vidId) => {
+    if (!collectionId) return
+    const nextPos =
+      (db
+        .prepare(`SELECT COALESCE(MAX(position), -1) AS m FROM collection_videos WHERE collection_id = ?`)
+        .get(collectionId)?.m ?? -1) + 1
+    db.prepare(
+      `INSERT OR IGNORE INTO collection_videos (collection_id, video_id, position, added_at)
+       VALUES (?, ?, ?, ?)`,
+    ).run(collectionId, vidId, nextPos, now)
+  }
+
+  const existingByPath = db.prepare(`SELECT * FROM videos WHERE storage_path = ?`).get(resolvedPath)
+  if (existingByPath) {
+    linkCollection(existingByPath.id)
+    return {
+      status: 'duplicate',
+      video: hydrateVideoDetail(existingByPath, { collectionId }),
+    }
+  }
+
+  const fileHash = await computeFastFileHash(resolvedPath)
+  const existingByHash = db.prepare(`SELECT * FROM videos WHERE file_hash = ?`).get(fileHash)
+  if (existingByHash) {
+    // If existing was an uploaded copy inside data/videos and we now found the real local file, upgrade it to linked!
+    if (existingByHash.source_type === 'uploaded' && existingByHash.storage_path !== resolvedPath) {
+      const oldCopyPath = existingByHash.storage_path
+      db.prepare(
+        `UPDATE videos SET source_type = 'linked', storage_path = ?, filename = ?, updated_at = ? WHERE id = ?`,
+      ).run(resolvedPath, path.basename(resolvedPath), now, existingByHash.id)
+      if (oldCopyPath && oldCopyPath.startsWith(VIDEOS_DIR)) {
+        await fsp.rm(oldCopyPath, { force: true }).catch(() => {})
+      }
+      linkCollection(existingByHash.id)
+      const upgraded = db.prepare(`SELECT * FROM videos WHERE id = ?`).get(existingByHash.id)
+      return {
+        status: 'upgraded',
+        video: hydrateVideoDetail(upgraded, { collectionId }),
+      }
+    }
+    linkCollection(existingByHash.id)
+    return {
+      status: 'duplicate',
+      video: hydrateVideoDetail(existingByHash, { collectionId }),
+    }
+  }
+
+  const videoId = crypto.randomUUID()
+  const filename = path.basename(resolvedPath)
+  const parentName = path.basename(path.dirname(resolvedPath))
+  const categoryId = getCategoryById(
+    inferCategoryFromPath(filename, [...extraFolderSegments, parentName]),
+  ).id
+  const seriesName = inferSeriesFromFilename(filename, categoryId)
+
+  const probed = await probeVideoFile(resolvedPath)
+  const thumbFile = probed ? await generateFfmpegThumbnail(resolvedPath, videoId, probed.duration) : null
+  const recordedAt =
+    probed?.creationTime && !Number.isNaN(Date.parse(probed.creationTime))
+      ? new Date(probed.creationTime).toISOString()
+      : stat.mtime.toISOString()
+
+  db.prepare(
+    `INSERT INTO videos (
+      id, title, author, description, category_id, series_name, filename, storage_path, source_type, mime_type,
+      file_size, file_hash, duration, width, height, codec,
+      recorded_at, created_at, updated_at, thumbnail_file
+    ) VALUES (?, ?, '', '', ?, ?, ?, ?, 'linked', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    videoId,
+    titleFromFilename(filename),
+    categoryId,
+    seriesName,
+    filename,
+    resolvedPath,
+    getMimeType(filename),
+    stat.size,
+    fileHash,
+    probed?.duration || 0,
+    probed?.width || 0,
+    probed?.height || 0,
+    probed?.codec || '',
+    recordedAt,
+    now,
+    now,
+    thumbFile,
+  )
+
+  linkCollection(videoId)
+
+  // Ensure lightweight rename watcher covers this newly linked file's parent directory
+  liveWatcher.watchFolder(path.dirname(resolvedPath), { mode: 'rename-only' })
+
+  const subs = await importSidecarSubtitles(resolvedPath, videoId)
+  const insertSub = db.prepare(
+    `INSERT INTO subtitles (id, video_id, label, language, file_name, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  )
+  for (const sub of subs) {
+    insertSub.run(sub.id, videoId, sub.label, sub.language, sub.fileName, now)
+  }
+
+  const created = db.prepare(`SELECT * FROM videos WHERE id = ?`).get(videoId)
+  return {
+    status: 'added',
+    subtitlesImported: subs.length,
+    video: hydrateVideoDetail(created, { collectionId }),
+  }
+}
+
 function revealFileInOs(filePath) {
-  const resolved = path.resolve(filePath)
+  let resolved = path.resolve(filePath)
+  try {
+    resolved = fs.realpathSync.native(resolved)
+  } catch {
+    // Keep path.resolve result if realpath fails
+  }
+
   if (process.platform === 'win32') {
-    const child = spawn('explorer.exe', [`/select,${resolved}`], {
+    const winPath = path.win32.resolve(resolved)
+    // explorer.exe requires quotes ONLY around the path (not around /select,),
+    // so windowsVerbatimArguments: true is essential when paths have spaces or Unicode.
+    const child = spawn('explorer.exe', [`/select,"${winPath}"`], {
+      windowsVerbatimArguments: true,
       detached: true,
       stdio: 'ignore',
     })
@@ -406,12 +723,114 @@ function revealFileInOs(filePath) {
   }
 }
 
-async function scanSingleFolder(resolvedDir, { autoCreateCollection = true } = {}) {
+async function deleteOriginalFileOnDisk(filePath) {
+  const resolved = path.resolve(filePath)
+  if (!fs.existsSync(resolved)) return { removed: false, method: 'missing' }
+
+  // Try sending to Windows Recycle Bin first for extra safety (file still disappears immediately from folder)
+  if (process.platform === 'win32') {
+    try {
+      const psScript = `
+Add-Type -AssemblyName Microsoft.VisualBasic
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
+  '${resolved.replace(/'/g, "''")}',
+  [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+  [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin
+)
+`
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64')
+      await new Promise((resolve, reject) => {
+        const child = spawn(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+          { stdio: 'ignore', windowsHide: true },
+        )
+        child.on('error', reject)
+        child.on('exit', (code) =>
+          code === 0 ? resolve() : reject(new Error(`RecycleBin exit ${code}`)),
+        )
+      })
+      if (!fs.existsSync(resolved)) {
+        return { removed: true, method: 'recycle-bin' }
+      }
+    } catch {
+      // Fallback to direct unlink if Recycle Bin is unavailable on this drive
+    }
+  }
+
+  await fsp.rm(resolved, { force: true })
+  return { removed: !fs.existsSync(resolved), method: 'permanent' }
+}
+
+async function deleteSingleVideoRecord(videoId, { deleteOriginal = false } = {}) {
+  const existing = db.prepare(`SELECT * FROM videos WHERE id = ?`).get(videoId)
+  if (!existing) return { deleted: false, deletedOriginalFile: false, method: 'missing' }
+
+  const subs = db.prepare(`SELECT file_name FROM subtitles WHERE video_id = ?`).all(videoId)
+  let frames
+  try {
+    frames = JSON.parse(existing.preview_frames_json || '[]')
+  } catch {
+    frames = []
+  }
+
+  let fileDeleteResult = { removed: false, method: 'kept' }
+  const shouldDeleteDiskFile =
+    existing.storage_path && (existing.source_type === 'uploaded' || deleteOriginal)
+
+  if (shouldDeleteDiskFile) {
+    liveWatcher.suppressTemporarily(existing.storage_path, 4500)
+    if (existing.source_type === 'linked' && deleteOriginal) {
+      fileDeleteResult = await deleteOriginalFileOnDisk(existing.storage_path)
+      const ext = path.extname(existing.storage_path)
+      const sidecarNfo = path.join(
+        path.dirname(existing.storage_path),
+        `${path.basename(existing.storage_path, ext)}.nfo`,
+      )
+      if (fs.existsSync(sidecarNfo)) {
+        await fsp.rm(sidecarNfo, { force: true }).catch(() => {})
+      }
+    } else {
+      await fsp.rm(existing.storage_path, { force: true })
+      fileDeleteResult = { removed: true, method: 'managed-copy' }
+    }
+  }
+
+  db.prepare(`DELETE FROM videos WHERE id = ?`).run(videoId)
+
+  if (existing.thumbnail_file) {
+    await fsp.rm(path.join(THUMBS_DIR, existing.thumbnail_file), { force: true }).catch(() => {})
+  }
+  for (const frame of frames) {
+    await fsp.rm(path.join(THUMBS_DIR, frame), { force: true }).catch(() => {})
+  }
+  for (const sub of subs) {
+    await fsp.rm(path.join(SUBTITLES_DIR, sub.file_name), { force: true }).catch(() => {})
+  }
+
+  return {
+    deleted: true,
+    deletedOriginalFile: fileDeleteResult.removed,
+    deleteMethod: fileDeleteResult.method,
+  }
+}
+
+async function scanSingleFolder(
+  resolvedDir,
+  { autoCreateCollection = true, targetCollectionId = '', isRescan = false } = {},
+) {
   const files = await walkVideoFolder(resolvedDir)
   const now = new Date().toISOString()
 
   let targetCollection = null
-  if (autoCreateCollection && files.length > 0) {
+  if (targetCollectionId) {
+    const explicitCol = db
+      .prepare(`SELECT id, name FROM collections WHERE id = ?`)
+      .get(targetCollectionId)
+    if (explicitCol) {
+      targetCollection = explicitCol
+    }
+  } else if (!isRescan && autoCreateCollection && files.length > 0) {
     const folderTitle = path.basename(resolvedDir).trim()
     if (folderTitle) {
       const existingCol = db
@@ -460,7 +879,7 @@ async function scanSingleFolder(resolvedDir, { autoCreateCollection = true } = {
   for (const filePath of files) {
     const existingByPath = findByPath.get(filePath)
     if (existingByPath) {
-      if (targetCollection) {
+      if (targetCollection && !isRescan) {
         linkToCol.run(targetCollection.id, existingByPath.id, colPos++, now)
       }
       skipped += 1
@@ -478,7 +897,7 @@ async function scanSingleFolder(resolvedDir, { autoCreateCollection = true } = {
     const fileHash = await computeFastFileHash(filePath)
     const existingByHash = findByHash.get(fileHash)
     if (existingByHash) {
-      if (targetCollection) {
+      if (targetCollection && !isRescan) {
         linkToCol.run(targetCollection.id, existingByHash.id, colPos++, now)
       }
       skipped += 1
@@ -535,16 +954,28 @@ async function scanSingleFolder(resolvedDir, { autoCreateCollection = true } = {
     .prepare(`SELECT id FROM watch_folders WHERE folder_path = ?`)
     .get(resolvedDir)
 
+  const savedColId = targetCollection?.id || ''
   if (existingFolder) {
     db.prepare(
-      `UPDATE watch_folders SET last_scanned_at = ?, video_count = ? WHERE id = ?`,
-    ).run(now, files.length, existingFolder.id)
+      `UPDATE watch_folders SET last_scanned_at = ?, video_count = ?, default_collection_id = ? WHERE id = ?`,
+    ).run(now, files.length, savedColId, existingFolder.id)
   } else {
     db.prepare(
-      `INSERT INTO watch_folders (id, folder_path, last_scanned_at, video_count, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).run(crypto.randomUUID(), resolvedDir, now, files.length, now)
+      `INSERT INTO watch_folders (id, folder_path, last_scanned_at, video_count, default_collection_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(crypto.randomUUID(), resolvedDir, now, files.length, savedColId, now)
   }
+
+  if (savedColId && !isProtectedSystemFolder(resolvedDir).protected) {
+    db.prepare(
+      `UPDATE collections SET linked_folder_path = ? WHERE id = ? AND (linked_folder_path IS NULL OR linked_folder_path = '')`,
+    ).run(resolvedDir, savedColId)
+  }
+
+  liveWatcher.watchFolder(resolvedDir, {
+    collectionId: savedColId || '',
+    mode: 'full',
+  })
 
   return {
     folderPath: resolvedDir,
@@ -571,6 +1002,47 @@ async function handleScanFolder(req, res) {
     return
   }
 
+  const targetCollectionId =
+    typeof body.targetCollectionId === 'string' ? body.targetCollectionId.trim() : ''
+
+  // Handle Windows MTP/PTP virtual paths (e.g. "This PC\Apple iPhone\Internal Storage\196912__")
+  if (isMtpVirtualPath(rawPath)) {
+    let colName = ''
+    if (targetCollectionId) {
+      const colRow = db.prepare(`SELECT name FROM collections WHERE id = ?`).get(targetCollectionId)
+      colName = colRow?.name || ''
+    }
+    const localDestDir =
+      typeof body.localDestDir === 'string' && body.localDestDir.trim()
+        ? path.resolve(body.localDestDir.trim())
+        : defaultMtpLocalDestination(rawPath, colName)
+
+    let mtpRes
+    try {
+      mtpRes = await importVideosFromMtpPath(rawPath, localDestDir)
+    } catch (err) {
+      sendError(res, 400, err.message || 'Không thể nhập video từ thiết bị điện thoại')
+      return
+    }
+
+    const summary = await scanSingleFolder(mtpRes.localDestDir, {
+      autoCreateCollection: body.autoCreateCollection !== false,
+      targetCollectionId,
+      isRescan: false,
+    })
+    const folders = db.prepare(`SELECT * FROM watch_folders ORDER BY created_at DESC`).all()
+    sendJson(res, 200, {
+      ...summary,
+      fromMtp: true,
+      mtpSourcePath: rawPath,
+      mtpFoundVideos: mtpRes.foundVideos,
+      mtpCopied: mtpRes.copied,
+      mtpSkippedExisting: mtpRes.skippedExisting,
+      folders,
+    })
+    return
+  }
+
   const resolvedDir = path.resolve(rawPath)
   let dirStat
   try {
@@ -587,6 +1059,8 @@ async function handleScanFolder(req, res) {
 
   const summary = await scanSingleFolder(resolvedDir, {
     autoCreateCollection: body.autoCreateCollection !== false,
+    targetCollectionId,
+    isRescan: Boolean(body.isRescan),
   })
   const folders = db.prepare(`SELECT * FROM watch_folders ORDER BY created_at DESC`).all()
   sendJson(res, 200, { ...summary, folders })
@@ -601,6 +1075,9 @@ async function handleListVideos(url, res) {
   const collectionTagParam = (url.searchParams.get('collectionTag') || '').trim()
   const tagMode = url.searchParams.get('tagMode') === 'any' ? 'any' : 'all'
   const resolution = url.searchParams.get('resolution') || 'all'
+  const status = url.searchParams.get('status') || 'all'
+  const watchStatus = url.searchParams.get('watchStatus') || 'all'
+  const durationFilter = url.searchParams.get('durationFilter') || 'all'
   const sort = url.searchParams.get('sort') || (collectionId ? 'collection_order' : 'recorded_desc')
 
   const baseConditions = []
@@ -670,6 +1147,51 @@ async function handleListVideos(url, res) {
     baseConditions.push('v.height > 0 AND v.height < 720')
   }
 
+  // Curation / unedited status filters
+  if (status === 'uncategorized') {
+    baseConditions.push("(v.category_id IS NULL OR v.category_id = '' OR v.category_id = 'other')")
+  } else if (status === 'untagged') {
+    baseConditions.push(`(
+      NOT EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id = v.id)
+      AND NOT EXISTS (SELECT 1 FROM collection_video_tags cvt WHERE cvt.video_id = v.id)
+    )`)
+  } else if (status === 'no_collection') {
+    baseConditions.push(
+      'NOT EXISTS (SELECT 1 FROM collection_videos cv WHERE cv.video_id = v.id)',
+    )
+  } else if (status === 'unsynced') {
+    baseConditions.push('v.last_synced_at IS NULL')
+  } else if (status === 'no_series') {
+    baseConditions.push("trim(COALESCE(v.series_name, '')) = ''")
+  } else if (status === 'needs_attention') {
+    baseConditions.push(`(
+      (v.category_id IS NULL OR v.category_id = '' OR v.category_id = 'other')
+      OR (
+        NOT EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id = v.id)
+        AND NOT EXISTS (SELECT 1 FROM collection_video_tags cvt WHERE cvt.video_id = v.id)
+      )
+      OR NOT EXISTS (SELECT 1 FROM collection_videos cv WHERE cv.video_id = v.id)
+    )`)
+  }
+
+  // Watch progress filters
+  if (watchStatus === 'unwatched') {
+    baseConditions.push('v.watch_count = 0 AND v.watch_position <= 1 AND v.completed = 0')
+  } else if (watchStatus === 'in_progress') {
+    baseConditions.push('v.watch_position > 1 AND v.completed = 0')
+  } else if (watchStatus === 'completed') {
+    baseConditions.push('v.completed = 1')
+  }
+
+  // Duration bucket filters
+  if (durationFilter === 'short') {
+    baseConditions.push('v.duration > 0 AND v.duration < 300')
+  } else if (durationFilter === 'medium') {
+    baseConditions.push('v.duration >= 300 AND v.duration <= 1800')
+  } else if (durationFilter === 'long') {
+    baseConditions.push('v.duration > 1800')
+  }
+
   if (q) {
     const like = `%${q}%`
     baseConditions.push(`(
@@ -737,20 +1259,38 @@ async function handleListVideos(url, res) {
       case 'created_desc':
         orderBy = 'v.created_at DESC'
         break
+      case 'created_asc':
+        orderBy = 'v.created_at ASC'
+        break
+      case 'updated_desc':
+        orderBy = 'v.updated_at DESC'
+        break
       case 'recorded_asc':
         orderBy = 'v.recorded_at ASC'
         break
       case 'title_asc':
         orderBy = 'lower(v.title) ASC'
         break
+      case 'title_desc':
+        orderBy = 'lower(v.title) DESC'
+        break
       case 'duration_desc':
         orderBy = 'v.duration DESC'
+        break
+      case 'duration_asc':
+        orderBy = 'CASE WHEN v.duration > 0 THEN 0 ELSE 1 END ASC, v.duration ASC'
         break
       case 'size_desc':
         orderBy = 'v.file_size DESC'
         break
+      case 'size_asc':
+        orderBy = 'v.file_size ASC'
+        break
       case 'rating_desc':
         orderBy = 'v.rating DESC, v.recorded_at DESC'
+        break
+      case 'watch_count_desc':
+        orderBy = 'v.watch_count DESC, v.last_watched_at DESC'
         break
       default:
         orderBy = 'v.recorded_at DESC, v.created_at DESC'
@@ -817,6 +1357,30 @@ async function handleRequest(req, res) {
     return
   }
 
+  // Server-Sent Events (SSE) for real-time folder watcher updates
+  if (pathname === '/api/events' && method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    })
+    res.write(`data: ${JSON.stringify({ type: 'connected', watcherCount: liveWatcher.getActiveCount() })}\n\n`)
+    sseClients.add(res)
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n')
+      } catch {
+        clearInterval(keepAlive)
+        sseClients.delete(res)
+      }
+    }, 25000)
+    req.on('close', () => {
+      clearInterval(keepAlive)
+      sseClients.delete(res)
+    })
+    return
+  }
+
   // API routes
   if (pathname === '/api/health' && method === 'GET') {
     const tools = await detectMediaTools()
@@ -824,6 +1388,7 @@ async function handleRequest(req, res) {
       status: 'ok',
       app: 'Chronotheca',
       tools,
+      watcherCount: liveWatcher.getActiveCount(),
       stats: getLibraryStats(),
     })
     return
@@ -854,6 +1419,101 @@ async function handleRequest(req, res) {
     return
   }
 
+  // Duplicate scanner & smart merge-delete cleaner
+  if (pathname === '/api/duplicates' && method === 'GET') {
+    const includeDiskFolders = url.searchParams.get('includeDisk') !== 'false'
+    const report = await scanLibraryDuplicates({ includeDiskFolders })
+    sendJson(res, 200, report)
+    return
+  }
+
+  if (pathname === '/api/duplicates/resolve' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const actions = Array.isArray(body.actions) ? body.actions : []
+    const deleteFiles = Boolean(body.deleteFiles)
+    const mergeMetadata = body.mergeMetadata !== false
+
+    let removedLibraryCount = 0
+    let removedDiskCount = 0
+    let freedBytes = 0
+    const failed = []
+
+    for (const act of actions) {
+      const keepVideoId = typeof act.keepVideoId === 'string' ? act.keepVideoId : ''
+      const removeVideoIds = Array.isArray(act.removeVideoIds) ? act.removeVideoIds.filter(Boolean) : []
+      const removeDiskPaths = Array.isArray(act.removeDiskPaths) ? act.removeDiskPaths.filter(Boolean) : []
+
+      for (const vid of removeVideoIds) {
+        if (vid === keepVideoId) continue
+        try {
+          const row = db.prepare(`SELECT file_size FROM videos WHERE id = ?`).get(vid)
+          if (mergeMetadata && keepVideoId) {
+            mergeVideoMetadataBeforeDelete(keepVideoId, vid)
+          }
+          const result = await deleteSingleVideoRecord(vid, { deleteOriginal: deleteFiles })
+          if (result.deleted) {
+            removedLibraryCount += 1
+            if (result.deletedOriginalFile && row?.file_size) {
+              freedBytes += Number(row.file_size) || 0
+            }
+          }
+        } catch (err) {
+          failed.push({ id: vid, error: err.message })
+        }
+      }
+
+      if (deleteFiles) {
+        for (const diskPath of removeDiskPaths) {
+          try {
+            const resolved = path.resolve(diskPath)
+            if (!fs.existsSync(resolved)) continue
+            const st = await fsp.stat(resolved)
+            liveWatcher.suppressTemporarily(resolved, 4500)
+            const resDel = await deleteOriginalFileOnDisk(resolved)
+            if (resDel.removed) {
+              removedDiskCount += 1
+              freedBytes += Number(st.size) || 0
+            }
+          } catch (err) {
+            failed.push({ path: diskPath, error: err.message })
+          }
+        }
+      }
+    }
+
+    sendJson(res, 200, {
+      removedLibraryCount,
+      removedDiskCount,
+      freedBytes,
+      failed,
+    })
+    return
+  }
+
+  if (pathname === '/api/files/reveal-path' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const target = typeof body.filePath === 'string' ? path.resolve(body.filePath) : ''
+    if (!target || !fs.existsSync(target)) {
+      sendError(res, 404, 'Không tìm thấy tệp trên ổ đĩa')
+      return
+    }
+    revealFileInOs(target)
+    sendJson(res, 200, { revealed: true })
+    return
+  }
+
   if (pathname === '/api/videos' && method === 'GET') {
     await handleListVideos(url, res)
     return
@@ -861,6 +1521,136 @@ async function handleRequest(req, res) {
 
   if (pathname === '/api/videos/upload' && method === 'POST') {
     await handleUploadVideo(req, res, url)
+    return
+  }
+
+  // Native OS File Picker -> directly links real files on disk without copying into data/
+  if (pathname === '/api/picker/files' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch {
+      body = {}
+    }
+    try {
+      const pickedPaths = await openNativeVideoFilePicker({ initialDir: body.initialDir || '' })
+      if (pickedPaths.length === 0) {
+        sendJson(res, 200, { cancelled: true, added: 0, skipped: 0, videos: [] })
+        return
+      }
+      const collectionId = typeof body.collectionId === 'string' ? body.collectionId : ''
+      const videos = []
+      let added = 0
+      let skipped = 0
+      let upgraded = 0
+      for (const filePath of pickedPaths) {
+        const result = await indexLocalVideoFile(filePath, { collectionId })
+        if (result.status === 'added') {
+          added += 1
+          videos.push(result.video)
+        } else if (result.status === 'upgraded') {
+          upgraded += 1
+          videos.push(result.video)
+        } else if (result.status === 'duplicate') {
+          skipped += 1
+          videos.push(result.video)
+        }
+      }
+      sendJson(res, 200, { cancelled: false, added, upgraded, skipped, videos })
+    } catch (err) {
+      sendError(res, 500, err.message || 'Không mở được hộp thoại chọn tệp')
+    }
+    return
+  }
+
+  // Native OS Folder Picker
+  if (pathname === '/api/picker/folder' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch {
+      body = {}
+    }
+    try {
+      const folderPath = await openNativeFolderPicker({ initialDir: body.initialDir || '' })
+      sendJson(res, 200, { cancelled: !folderPath, folderPath })
+    } catch (err) {
+      sendError(res, 500, err.message || 'Không mở được hộp thoại chọn thư mục')
+    }
+    return
+  }
+
+  // Direct zero-copy import by explicit local paths
+  if (pathname === '/api/videos/import-paths' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const paths = Array.isArray(body.paths) ? body.paths.filter(Boolean) : []
+    const collectionId = typeof body.collectionId === 'string' ? body.collectionId : ''
+    const videos = []
+    let added = 0
+    let skipped = 0
+    let upgraded = 0
+    for (const filePath of paths) {
+      const result = await indexLocalVideoFile(filePath, { collectionId })
+      if (result.status === 'added') {
+        added += 1
+        videos.push(result.video)
+      } else if (result.status === 'upgraded') {
+        upgraded += 1
+        videos.push(result.video)
+      } else if (result.status === 'duplicate') {
+        skipped += 1
+        videos.push(result.video)
+      }
+    }
+    sendJson(res, 200, { added, upgraded, skipped, videos })
+    return
+  }
+
+  // Zero-copy resolver for browser Drag-and-Drop: finds the real file on Downloads/Videos/Desktop/etc.
+  if (pathname === '/api/videos/resolve-local' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const extraDirs = [
+      ...(Array.isArray(body.extraSearchDirs) ? body.extraSearchDirs : []),
+      ...getKnownLocalSearchDirs(),
+    ]
+    const matchedPath = await resolveLocalFilePath({
+      filename: body.filename,
+      fileSize: body.fileSize,
+      headHash: body.headHash || '',
+      extraSearchDirs: extraDirs,
+      excludeDir: VIDEOS_DIR,
+    })
+
+    if (!matchedPath) {
+      sendJson(res, 200, { resolved: false })
+      return
+    }
+
+    const collectionId = typeof body.collectionId === 'string' ? body.collectionId : ''
+    const result = await indexLocalVideoFile(matchedPath, { collectionId })
+    if (!result.video) {
+      sendJson(res, 200, { resolved: false })
+      return
+    }
+    sendJson(res, 200, {
+      resolved: true,
+      linkedPath: matchedPath,
+      duplicate: result.status === 'duplicate',
+      upgraded: result.status === 'upgraded',
+      video: result.video,
+    })
     return
   }
 
@@ -874,6 +1664,163 @@ async function handleRequest(req, res) {
       }
     }
     sendJson(res, 200, { removed })
+    return
+  }
+
+  if (pathname === '/api/videos/batch-rename' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const videoIds = Array.isArray(body.videoIds) ? body.videoIds.filter(Boolean) : []
+    const pattern = String(body.pattern || '').trim()
+    if (videoIds.length === 0 || !pattern) {
+      sendError(res, 400, 'Vui lòng chọn video và nhập mẫu đổi tên')
+      return
+    }
+    const startNumber = Number.isFinite(Number(body.startNumber))
+      ? Math.max(0, Math.round(Number(body.startNumber)))
+      : 1
+    const writeToFile = body.writeToFile !== false
+    const syncFilename = body.syncFilename !== false
+    const seriesOverride = typeof body.seriesName === 'string' ? body.seriesName.trim() : ''
+
+    const now = new Date().toISOString()
+    let renamedCount = 0
+    let syncedFilesCount = 0
+    const failedIds = []
+    const updatedVideos = []
+
+    for (let idx = 0; idx < videoIds.length; idx += 1) {
+      const vid = videoIds[idx]
+      const existing = db.prepare(`SELECT * FROM videos WHERE id = ?`).get(vid)
+      if (!existing) continue
+
+      const seq = startNumber + idx
+      const dateStr = (existing.recorded_at || now).slice(0, 10)
+      const effectiveSeries = seriesOverride || existing.series_name || ''
+      const newTitle = pattern
+        .replace(/\{nnn\}/gi, String(seq).padStart(3, '0'))
+        .replace(/\{nn\}/gi, String(seq).padStart(2, '0'))
+        .replace(/\{n\}/gi, String(seq))
+        .replace(/\{name\}/gi, existing.title || '')
+        .replace(/\{series\}/gi, effectiveSeries)
+        .replace(/\{date\}/gi, dateStr)
+        .replace(/\s+/g, ' ')
+        .trim()
+
+      if (!newTitle) continue
+
+      let storagePath = existing.storage_path
+      let filename = existing.filename
+      let lastSyncedAt = existing.last_synced_at
+      let fileSize = existing.file_size
+
+      if (writeToFile || syncFilename) {
+        liveWatcher.suppressTemporarily(existing.storage_path, 5000)
+        const currentTags = db
+          .prepare(
+            `SELECT t.name FROM tags t INNER JOIN video_tags vt ON vt.tag_id = t.id WHERE vt.video_id = ? ORDER BY t.name ASC`,
+          )
+          .all(vid)
+          .map((t) => t.name)
+        const catObj = getCategoryById(existing.category_id || 'other')
+        const genreTags =
+          catObj.id !== 'other' && !currentTags.includes(catObj.name)
+            ? [catObj.name, ...currentTags]
+            : currentTags
+
+        try {
+          const syncRes = await syncMetadataToOriginalFile({
+            storagePath: existing.storage_path,
+            title: newTitle,
+            author: existing.author || '',
+            description: existing.description || '',
+            tags: genreTags,
+            recordedAt: existing.recorded_at,
+            syncFilename,
+          })
+          if (syncRes.storagePath) {
+            liveWatcher.suppressTemporarily(syncRes.storagePath, 5000)
+            storagePath = syncRes.storagePath
+          }
+          if (syncRes.filename) filename = syncRes.filename
+          if (syncRes.synced) {
+            lastSyncedAt = now
+            syncedFilesCount += 1
+            try {
+              fileSize = (await fsp.stat(storagePath)).size
+            } catch {
+              // Keep existing fileSize
+            }
+          }
+        } catch {
+          failedIds.push(vid)
+        }
+      }
+
+      db.prepare(
+        `UPDATE videos
+         SET title = ?, series_name = ?, filename = ?, storage_path = ?, file_size = ?,
+             last_synced_at = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(newTitle, effectiveSeries, filename, storagePath, fileSize, lastSyncedAt, now, vid)
+
+      renamedCount += 1
+      const updated = db.prepare(`SELECT * FROM videos WHERE id = ?`).get(vid)
+      updatedVideos.push(hydrateVideo(updated))
+    }
+
+    sendJson(res, 200, {
+      renamedCount,
+      syncedFilesCount,
+      failedIds,
+      videos: updatedVideos,
+    })
+    return
+  }
+
+  if (pathname === '/api/videos/batch-delete' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const videoIds = Array.isArray(body.videoIds) ? body.videoIds.filter(Boolean) : []
+    if (videoIds.length === 0) {
+      sendError(res, 400, 'Chưa chọn video nào')
+      return
+    }
+    const deleteOriginal = Boolean(body.deleteFile)
+    let deletedCount = 0
+    let deletedFilesCount = 0
+    let lastMethod = 'kept'
+    const failedIds = []
+
+    for (const vid of videoIds) {
+      try {
+        const result = await deleteSingleVideoRecord(vid, { deleteOriginal })
+        if (result.deleted) deletedCount += 1
+        if (result.deletedOriginalFile) {
+          deletedFilesCount += 1
+          lastMethod = result.deleteMethod
+        }
+      } catch {
+        failedIds.push(vid)
+      }
+    }
+
+    sendJson(res, 200, {
+      deletedCount,
+      deletedFilesCount,
+      deleteMethod: lastMethod,
+      failedIds,
+    })
     return
   }
 
@@ -891,29 +1838,34 @@ async function handleRequest(req, res) {
       return
     }
     const now = new Date().toISOString()
-    const hasCategory = typeof body.categoryId === 'string' && body.categoryId.trim() !== ''
-    const validCatId = hasCategory ? getCategoryById(body.categoryId.trim()).id : null
-    const hasSeries = typeof body.seriesName === 'string'
-    const cleanSeries = hasSeries ? body.seriesName.trim() : null
+    const setParts = ['updated_at = ?']
+    const baseValues = [now]
 
+    if (typeof body.categoryId === 'string' && body.categoryId.trim() !== '') {
+      setParts.push('category_id = ?')
+      baseValues.push(getCategoryById(body.categoryId.trim()).id)
+    }
+    if (typeof body.seriesName === 'string') {
+      setParts.push('series_name = ?')
+      baseValues.push(body.seriesName.trim())
+    }
+    if (typeof body.isFavorite === 'boolean') {
+      setParts.push('is_favorite = ?')
+      baseValues.push(body.isFavorite ? 1 : 0)
+    }
+    if (typeof body.watchLater === 'boolean') {
+      setParts.push('watch_later = ?')
+      baseValues.push(body.watchLater ? 1 : 0)
+    }
+
+    if (setParts.length === 1) {
+      sendJson(res, 200, { updated: 0 })
+      return
+    }
+
+    const stmt = db.prepare(`UPDATE videos SET ${setParts.join(', ')} WHERE id = ?`)
     for (const vid of videoIds) {
-      if (hasCategory && hasSeries) {
-        db.prepare(
-          `UPDATE videos SET category_id = ?, series_name = ?, updated_at = ? WHERE id = ?`,
-        ).run(validCatId, cleanSeries, now, vid)
-      } else if (hasCategory) {
-        db.prepare(`UPDATE videos SET category_id = ?, updated_at = ? WHERE id = ?`).run(
-          validCatId,
-          now,
-          vid,
-        )
-      } else if (hasSeries) {
-        db.prepare(`UPDATE videos SET series_name = ?, updated_at = ? WHERE id = ?`).run(
-          cleanSeries,
-          now,
-          vid,
-        )
-      }
+      stmt.run(...baseValues, vid)
     }
     sendJson(res, 200, { updated: videoIds.length })
     return
@@ -1047,6 +1999,7 @@ async function handleRequest(req, res) {
       let fileSync = null
 
       if (body.writeToFile || body.syncFilename) {
+        liveWatcher.suppressTemporarily(existing.storage_path, 5000)
         const currentTags = db
           .prepare(
             `SELECT t.name FROM tags t INNER JOIN video_tags vt ON vt.tag_id = t.id WHERE vt.video_id = ? ORDER BY t.name ASC`,
@@ -1071,7 +2024,10 @@ async function handleRequest(req, res) {
           syncFilename: Boolean(body.syncFilename),
         })
 
-        if (fileSync.storagePath) storagePath = fileSync.storagePath
+        if (fileSync.storagePath) {
+          liveWatcher.suppressTemporarily(fileSync.storagePath, 5000)
+          storagePath = fileSync.storagePath
+        }
         if (fileSync.filename) filename = fileSync.filename
         if (fileSync.synced) {
           lastSyncedAt = now
@@ -1118,30 +2074,84 @@ async function handleRequest(req, res) {
     }
 
     if (!subRoute && method === 'DELETE') {
-      const subs = db.prepare(`SELECT file_name FROM subtitles WHERE video_id = ?`).all(videoId)
-      let frames
+      const deleteOriginal =
+        url.searchParams.get('deleteFile') === 'true' ||
+        url.searchParams.get('deleteFile') === '1'
       try {
-        frames = JSON.parse(existing.preview_frames_json || '[]')
+        const result = await deleteSingleVideoRecord(videoId, { deleteOriginal })
+        sendJson(res, 200, {
+          deleted: true,
+          id: videoId,
+          deletedOriginalFile: result.deletedOriginalFile,
+          deleteMethod: result.deleteMethod,
+        })
+      } catch (err) {
+        sendError(
+          res,
+          500,
+          `Không thể xóa tệp gốc trên ổ đĩa (có thể tệp đang được mở ở ứng dụng khác): ${err.message}`,
+        )
+      }
+      return
+    }
+
+    if (subRoute === 'relink' && method === 'POST') {
+      let body
+      try {
+        body = await readJsonBody(req)
       } catch {
-        frames = []
+        body = {}
       }
-
-      db.prepare(`DELETE FROM videos WHERE id = ?`).run(videoId)
-
-      if (existing.source_type === 'uploaded' && existing.storage_path) {
-        await fsp.rm(existing.storage_path, { force: true }).catch(() => {})
+      let targetPath = typeof body.filePath === 'string' ? body.filePath.trim() : ''
+      if (!targetPath) {
+        try {
+          const picked = await openNativeVideoFilePicker()
+          targetPath = picked[0] || ''
+        } catch (err) {
+          sendError(res, 500, err.message || 'Không mở được hộp thoại chọn tệp')
+          return
+        }
       }
-      if (existing.thumbnail_file) {
-        await fsp.rm(path.join(THUMBS_DIR, existing.thumbnail_file), { force: true }).catch(() => {})
+      if (!targetPath) {
+        sendJson(res, 200, { cancelled: true })
+        return
       }
-      for (const frame of frames) {
-        await fsp.rm(path.join(THUMBS_DIR, frame), { force: true }).catch(() => {})
+      const resolvedTarget = path.resolve(targetPath)
+      if (!fs.existsSync(resolvedTarget)) {
+        sendError(res, 404, 'Không tìm thấy tệp đã chọn')
+        return
       }
-      for (const sub of subs) {
-        await fsp.rm(path.join(SUBTITLES_DIR, sub.file_name), { force: true }).catch(() => {})
+      const oldPath = existing.storage_path
+      const oldSource = existing.source_type
+      const stat = await fsp.stat(resolvedTarget)
+      const fileHash = await computeFastFileHash(resolvedTarget)
+      db.prepare(
+        `UPDATE videos
+         SET source_type = 'linked', storage_path = ?, filename = ?, file_size = ?, file_hash = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        resolvedTarget,
+        path.basename(resolvedTarget),
+        stat.size,
+        fileHash,
+        new Date().toISOString(),
+        videoId,
+      )
+      // Free up redundant copy in data/videos/ when switching an uploaded copy to its real local file
+      if (
+        oldSource === 'uploaded' &&
+        oldPath &&
+        path.resolve(oldPath).startsWith(path.resolve(VIDEOS_DIR)) &&
+        path.resolve(oldPath).toLowerCase() !== resolvedTarget.toLowerCase()
+      ) {
+        await fsp.rm(oldPath, { force: true }).catch(() => {})
       }
-
-      sendJson(res, 200, { deleted: true, id: videoId })
+      const updated = db.prepare(`SELECT * FROM videos WHERE id = ?`).get(videoId)
+      sendJson(res, 200, {
+        cancelled: false,
+        freedCopy: oldSource === 'uploaded',
+        video: hydrateVideoDetail(updated, { collectionId: collectionContext }),
+      })
       return
     }
 
@@ -1158,15 +2168,31 @@ async function handleRequest(req, res) {
     if (subRoute === 'cover' && method === 'POST') {
       let body
       try {
-        body = await readJsonBody(req, 6 * 1024 * 1024)
+        body = await readJsonBody(req, 12 * 1024 * 1024)
       } catch (err) {
         sendError(res, 400, err.message)
         return
       }
-      const saved = await saveDataUrlImage(body.imageDataUrl, `${videoId}-thumb`)
+      let saved = null
+      try {
+        if (body.imageUrl) {
+          saved = await downloadRemoteImage(body.imageUrl, THUMBS_DIR, `${videoId}-cover`)
+        } else if (body.imageDataUrl) {
+          saved = await saveDataUrlImage(
+            body.imageDataUrl,
+            `${videoId}-cover-${Date.now().toString(36)}`,
+          )
+        }
+      } catch (err) {
+        sendError(res, 400, err.message || 'Không thể tải ảnh bìa')
+        return
+      }
       if (!saved) {
         sendError(res, 400, 'Dữ liệu ảnh bìa không hợp lệ')
         return
+      }
+      if (existing.thumbnail_file && existing.thumbnail_file !== saved) {
+        await fsp.rm(path.join(THUMBS_DIR, existing.thumbnail_file), { force: true }).catch(() => {})
       }
       db.prepare(`UPDATE videos SET thumbnail_file = ?, updated_at = ? WHERE id = ?`).run(
         saved,
@@ -1361,19 +2387,105 @@ async function handleRequest(req, res) {
     return
   }
 
+  // List connected portable MTP devices (iPhone, Android) on Windows
+  if (pathname === '/api/mtp/devices' && method === 'GET') {
+    try {
+      const devices = await listConnectedMtpDevices()
+      sendJson(res, 200, { devices })
+    } catch (err) {
+      sendError(res, 500, err.message || 'Không thể kiểm tra thiết bị điện thoại')
+    }
+    return
+  }
+
+  // Online Metadata & Cover Lookup (Wikipedia VI/EN, TVMaze, iTunes, YouTube oEmbed — zero API key)
+  if (pathname === '/api/online/search' && method === 'GET') {
+    const q = (url.searchParams.get('q') || '').trim()
+    const type = (url.searchParams.get('type') || 'video').trim()
+    if (!q) {
+      sendJson(res, 200, { query: '', results: [] })
+      return
+    }
+    try {
+      const data = await lookupOnlineMetadata(q, { type })
+      sendJson(res, 200, data)
+    } catch (err) {
+      sendError(res, 502, err.message || 'Không thể tra cứu thông tin trực tuyến')
+    }
+    return
+  }
+
   // Collections routes
   if (pathname === '/api/collections' && method === 'GET') {
-    const collections = db
+    const rawCollections = db
       .prepare(
-        `SELECT c.id, c.name, c.description, c.color, c.created_at AS createdAt, c.updated_at AS updatedAt,
+        `SELECT c.id, c.name, c.description, c.color,
+                c.cover_video_id AS coverVideoId,
+                c.cover_image_file AS coverImageFile,
+                c.linked_folder_path AS linkedFolderPath,
+                c.created_at AS createdAt, c.updated_at AS updatedAt,
                 COUNT(DISTINCT cv.video_id) AS videoCount,
+                COALESCE(SUM(v.duration), 0) AS totalDuration,
+                COALESCE(SUM(v.file_size), 0) AS totalBytes,
                 (SELECT COUNT(*) FROM collection_tags ct WHERE ct.collection_id = c.id) AS tagCount
          FROM collections c
          LEFT JOIN collection_videos cv ON cv.collection_id = c.id
+         LEFT JOIN videos v ON v.id = cv.video_id
          GROUP BY c.id
          ORDER BY c.created_at DESC`,
       )
       .all()
+
+    const thumbQuery = db.prepare(
+      `SELECT v.id, v.thumbnail_file
+       FROM collection_videos cv
+       JOIN videos v ON v.id = cv.video_id
+       WHERE cv.collection_id = ? AND v.thumbnail_file IS NOT NULL AND v.thumbnail_file != ''
+       ORDER BY cv.position ASC, v.recorded_at DESC
+       LIMIT 12`,
+    )
+    const coverByIdQuery = db.prepare(`SELECT id, thumbnail_file FROM videos WHERE id = ?`)
+
+    const collections = rawCollections.map((col) => {
+      let coverUrl = null
+      if (col.coverImageFile && fs.existsSync(path.join(THUMBS_DIR, col.coverImageFile))) {
+        coverUrl = `/media/thumb/${encodeURIComponent(col.coverImageFile)}`
+      } else if (col.coverVideoId) {
+        const chosen = coverByIdQuery.get(col.coverVideoId)
+        if (chosen?.thumbnail_file && fs.existsSync(path.join(THUMBS_DIR, chosen.thumbnail_file))) {
+          coverUrl = `/media/thumb/${encodeURIComponent(chosen.thumbnail_file)}`
+        }
+      }
+
+      const coverThumbnails = []
+      for (const row of thumbQuery.all(col.id)) {
+        if (coverThumbnails.length >= 4) break
+        if (row.thumbnail_file && fs.existsSync(path.join(THUMBS_DIR, row.thumbnail_file))) {
+          coverThumbnails.push(`/media/thumb/${encodeURIComponent(row.thumbnail_file)}`)
+        }
+      }
+
+      const linkedFolderPath = col.linkedFolderPath || ''
+      const folderExists = Boolean(linkedFolderPath && fs.existsSync(linkedFolderPath))
+      const guard = linkedFolderPath
+        ? isProtectedSystemFolder(linkedFolderPath)
+        : { protected: false, reason: '' }
+
+      return {
+        ...col,
+        coverVideoId: col.coverVideoId || '',
+        coverImageFile: col.coverImageFile || '',
+        linkedFolderPath,
+        folderExists,
+        folderProtected: guard.protected,
+        folderProtectedReason: guard.reason,
+        canRenameFolder: Boolean(linkedFolderPath && folderExists && !guard.protected),
+        hasCustomCover: Boolean(coverUrl),
+        coverUrl,
+        coverThumbnails,
+      }
+    })
+
     sendJson(res, 200, { collections })
     return
   }
@@ -1410,10 +2522,22 @@ async function handleRequest(req, res) {
     }
     const id = crypto.randomUUID()
     const now = new Date().toISOString()
+    const linkedFolderPath =
+      typeof body.linkedFolderPath === 'string' && body.linkedFolderPath.trim()
+        ? path.resolve(body.linkedFolderPath.trim())
+        : ''
     db.prepare(
-      `INSERT INTO collections (id, name, description, color, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(id, name, String(body.description || '').trim(), body.color || '#e48ea6', now, now)
+      `INSERT INTO collections (id, name, description, color, linked_folder_path, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      name,
+      String(body.description || '').trim(),
+      body.color || '#e48ea6',
+      linkedFolderPath,
+      now,
+      now,
+    )
 
     sendJson(res, 201, {
       collection: {
@@ -1583,6 +2707,32 @@ async function handleRequest(req, res) {
     return
   }
 
+  // Batch remove videos from collection: POST /api/collections/:id/videos/batch-remove
+  const colBatchRemoveMatch = pathname.match(/^\/api\/collections\/([^/]+)\/videos\/batch-remove$/)
+  if (colBatchRemoveMatch && method === 'POST') {
+    const collectionId = decodeURIComponent(colBatchRemoveMatch[1])
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const videoIds = Array.isArray(body.videoIds) ? body.videoIds.filter(Boolean) : []
+    const delLink = db.prepare(
+      `DELETE FROM collection_videos WHERE collection_id = ? AND video_id = ?`,
+    )
+    const delTags = db.prepare(
+      `DELETE FROM collection_video_tags WHERE collection_id = ? AND video_id = ?`,
+    )
+    for (const vid of videoIds) {
+      delLink.run(collectionId, vid)
+      delTags.run(collectionId, vid)
+    }
+    sendJson(res, 200, { removed: videoIds.length })
+    return
+  }
+
   // Batch add videos to collection: POST /api/collections/:id/videos/batch
   const colBatchMatch = pathname.match(/^\/api\/collections\/([^/]+)\/videos\/batch$/)
   if (colBatchMatch && method === 'POST') {
@@ -1608,6 +2758,169 @@ async function handleRequest(req, res) {
       ins.run(collectionId, vid, pos++, now)
     }
     sendJson(res, 200, { added: videoIds.length })
+    return
+  }
+
+  // Move 1 or many videos to a target Collection (with optional physical file move into linked_folder_path)
+  const colMoveMatch = pathname.match(/^\/api\/collections\/([^/]+)\/move-videos$/)
+  if (colMoveMatch && method === 'POST') {
+    const targetCollectionId = decodeURIComponent(colMoveMatch[1])
+    const targetCol = db
+      .prepare(`SELECT id, name, linked_folder_path FROM collections WHERE id = ?`)
+      .get(targetCollectionId)
+    if (!targetCol) {
+      sendError(res, 404, 'Không tìm thấy bộ sưu tập đích')
+      return
+    }
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const videoIds = Array.isArray(body.videoIds) ? body.videoIds.filter(Boolean) : []
+    if (videoIds.length === 0) {
+      sendError(res, 400, 'Chưa chọn video nào để chuyển')
+      return
+    }
+
+    const fromCollectionId =
+      typeof body.fromCollectionId === 'string' ? body.fromCollectionId.trim() : ''
+    const removeFromSource = body.removeFromSource !== false && Boolean(fromCollectionId)
+    const wantMoveFiles = Boolean(body.moveFiles)
+    const destFolder =
+      wantMoveFiles && targetCol.linked_folder_path && fs.existsSync(targetCol.linked_folder_path)
+        ? targetCol.linked_folder_path
+        : ''
+
+    let pos =
+      (db
+        .prepare(`SELECT COALESCE(MAX(position), -1) AS m FROM collection_videos WHERE collection_id = ?`)
+        .get(targetCollectionId)?.m ?? -1) + 1
+    const now = new Date().toISOString()
+
+    const getVideoRow = db.prepare(`SELECT * FROM videos WHERE id = ?`)
+    const updateVideoFile = db.prepare(
+      `UPDATE videos SET storage_path = ?, filename = ?, updated_at = ? WHERE id = ?`,
+    )
+    const addLink = db.prepare(
+      `INSERT OR IGNORE INTO collection_videos (collection_id, video_id, position, added_at)
+       VALUES (?, ?, ?, ?)`,
+    )
+    const delLink = db.prepare(
+      `DELETE FROM collection_videos WHERE collection_id = ? AND video_id = ?`,
+    )
+    const delColTags = db.prepare(
+      `DELETE FROM collection_video_tags WHERE collection_id = ? AND video_id = ?`,
+    )
+
+    let movedCount = 0
+    let filesMoved = 0
+    let crossDriveCount = 0
+    let sidecarsMoved = 0
+    const errors = []
+
+    for (const vid of videoIds) {
+      const row = getVideoRow.get(vid)
+      if (!row) continue
+
+      if (destFolder && row.source_type === 'linked') {
+        try {
+          const mv = await moveVideoFileToFolder({
+            videoRow: row,
+            destFolderPath: destFolder,
+            liveWatcher,
+          })
+          if (mv.moved) {
+            updateVideoFile.run(mv.newPath, mv.newFilename, now, vid)
+            filesMoved += 1
+            if (mv.crossDrive) crossDriveCount += 1
+            sidecarsMoved += mv.sidecarsMoved || 0
+          }
+        } catch (err) {
+          errors.push(`${row.title}: ${err.message}`)
+          continue
+        }
+      }
+
+      addLink.run(targetCollectionId, vid, pos++, now)
+      if (removeFromSource && fromCollectionId !== targetCollectionId) {
+        delLink.run(fromCollectionId, vid)
+        delColTags.run(fromCollectionId, vid)
+      }
+      movedCount += 1
+    }
+
+    sendJson(res, 200, {
+      movedCount,
+      filesMoved,
+      crossDriveCount,
+      sidecarsMoved,
+      destFolder,
+      targetCollection: { id: targetCol.id, name: targetCol.name },
+      errors,
+    })
+    return
+  }
+
+  // Upload / fetch custom cover image for a Collection: POST /api/collections/:id/cover
+  const colCoverMatch = pathname.match(/^\/api\/collections\/([^/]+)\/cover$/)
+  if (colCoverMatch && method === 'POST') {
+    const collectionId = decodeURIComponent(colCoverMatch[1])
+    const existing = db.prepare(`SELECT * FROM collections WHERE id = ?`).get(collectionId)
+    if (!existing) {
+      sendError(res, 404, 'Không tìm thấy bộ sưu tập')
+      return
+    }
+    let body
+    try {
+      body = await readJsonBody(req, 12 * 1024 * 1024)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+    const now = new Date().toISOString()
+    if (body.clear) {
+      if (existing.cover_image_file) {
+        await fsp.rm(path.join(THUMBS_DIR, existing.cover_image_file), { force: true }).catch(() => {})
+      }
+      db.prepare(
+        `UPDATE collections SET cover_image_file = '', cover_video_id = '', updated_at = ? WHERE id = ?`,
+      ).run(now, collectionId)
+      sendJson(res, 200, { cleared: true, coverUrl: null })
+      return
+    }
+
+    let saved = null
+    try {
+      if (body.imageUrl) {
+        saved = await downloadRemoteImage(body.imageUrl, THUMBS_DIR, `col-${collectionId}`)
+      } else if (body.imageDataUrl) {
+        saved = await saveDataUrlImage(
+          body.imageDataUrl,
+          `col-${collectionId}-${Date.now().toString(36)}`,
+        )
+      }
+    } catch (err) {
+      sendError(res, 400, err.message || 'Không thể tải ảnh bìa bộ sưu tập')
+      return
+    }
+    if (!saved) {
+      sendError(res, 400, 'Dữ liệu ảnh bìa không hợp lệ')
+      return
+    }
+    if (existing.cover_image_file && existing.cover_image_file !== saved) {
+      await fsp.rm(path.join(THUMBS_DIR, existing.cover_image_file), { force: true }).catch(() => {})
+    }
+    db.prepare(
+      `UPDATE collections SET cover_image_file = ?, cover_video_id = '', updated_at = ? WHERE id = ?`,
+    ).run(saved, now, collectionId)
+    sendJson(res, 200, {
+      ok: true,
+      coverImageFile: saved,
+      coverUrl: `/media/thumb/${encodeURIComponent(saved)}`,
+    })
     return
   }
 
@@ -1638,13 +2951,76 @@ async function handleRequest(req, res) {
       const description =
         typeof body.description === 'string' ? body.description : existing.description
       const color = body.color || existing.color
+      const hasCoverVideoUpdate = typeof body.coverVideoId === 'string'
+      const coverVideoId = hasCoverVideoUpdate
+        ? body.coverVideoId.trim()
+        : existing.cover_video_id || ''
+      let coverImageFile = existing.cover_image_file || ''
+      if (hasCoverVideoUpdate && coverImageFile) {
+        await fsp.rm(path.join(THUMBS_DIR, coverImageFile), { force: true }).catch(() => {})
+        coverImageFile = ''
+      }
+      let linkedFolderPath =
+        typeof body.linkedFolderPath === 'string'
+          ? body.linkedFolderPath.trim()
+            ? path.resolve(body.linkedFolderPath.trim())
+            : ''
+          : existing.linked_folder_path || ''
+
+      let folderSync = null
+      if (body.renameFolder && name !== existing.name && linkedFolderPath) {
+        try {
+          folderSync = await renameCollectionFolderOnDisk({
+            db,
+            liveWatcher,
+            collectionId,
+            oldFolderPath: linkedFolderPath,
+            newCollectionName: name,
+          })
+          if (folderSync?.newFolderPath) {
+            linkedFolderPath = folderSync.newFolderPath
+          }
+        } catch (err) {
+          sendError(res, 400, err.message || 'Không thể đổi tên thư mục gốc trên ổ đĩa')
+          return
+        }
+      }
+
+      const now = new Date().toISOString()
       db.prepare(
-        `UPDATE collections SET name = ?, description = ?, color = ?, updated_at = ? WHERE id = ?`,
-      ).run(name, description, color, new Date().toISOString(), collectionId)
-      sendJson(res, 200, { id: collectionId, name, description, color })
+        `UPDATE collections SET name = ?, description = ?, color = ?, cover_video_id = ?, cover_image_file = ?, linked_folder_path = ?, updated_at = ? WHERE id = ?`,
+      ).run(
+        name,
+        description,
+        color,
+        coverVideoId,
+        coverImageFile,
+        linkedFolderPath,
+        now,
+        collectionId,
+      )
+      const updated = {
+        id: collectionId,
+        name,
+        description,
+        color,
+        coverVideoId,
+        coverImageFile,
+        linkedFolderPath,
+        createdAt: existing.created_at,
+        updatedAt: now,
+      }
+      sendJson(res, 200, { ...updated, collection: updated, folderSync })
       return
     }
     if (method === 'DELETE') {
+      const existingCol = db.prepare(`SELECT cover_image_file FROM collections WHERE id = ?`).get(collectionId)
+      if (existingCol?.cover_image_file) {
+        await fsp.rm(path.join(THUMBS_DIR, existingCol.cover_image_file), { force: true }).catch(() => {})
+      }
+      db.prepare(`UPDATE watch_folders SET default_collection_id = '' WHERE default_collection_id = ?`).run(
+        collectionId,
+      )
       db.prepare(`DELETE FROM collections WHERE id = ?`).run(collectionId)
       sendJson(res, 200, { deleted: true, id: collectionId })
       return
@@ -1762,13 +3138,19 @@ async function handleRequest(req, res) {
   }
 
   if (pathname === '/api/folders/rescan-all' && method === 'POST') {
-    const savedFolders = db.prepare(`SELECT folder_path FROM watch_folders`).all()
+    const savedFolders = db
+      .prepare(`SELECT folder_path, default_collection_id FROM watch_folders`)
+      .all()
     let scannedCount = 0
     let totalAdded = 0
     let totalSubtitles = 0
     for (const f of savedFolders) {
       if (!fs.existsSync(f.folder_path)) continue
-      const summary = await scanSingleFolder(f.folder_path, { autoCreateCollection: true })
+      const summary = await scanSingleFolder(f.folder_path, {
+        autoCreateCollection: false,
+        targetCollectionId: f.default_collection_id || '',
+        isRescan: true,
+      })
       scannedCount += 1
       totalAdded += summary.added
       totalSubtitles += summary.subtitlesImported
@@ -1781,8 +3163,12 @@ async function handleRequest(req, res) {
   const folderItemMatch = pathname.match(/^\/api\/folders\/([^/]+)$/)
   if (folderItemMatch && method === 'DELETE') {
     const id = decodeURIComponent(folderItemMatch[1])
+    const existingFolder = db.prepare(`SELECT folder_path FROM watch_folders WHERE id = ?`).get(id)
     db.prepare(`DELETE FROM watch_folders WHERE id = ?`).run(id)
-    sendJson(res, 200, { deleted: true, id })
+    if (existingFolder?.folder_path) {
+      liveWatcher.unwatchFolder(existingFolder.folder_path)
+    }
+    sendJson(res, 200, { deleted: true, id, watcherCount: liveWatcher.getActiveCount() })
     return
   }
 
@@ -1827,5 +3213,8 @@ const server = http.createServer((req, res) => {
 })
 
 server.listen(PORT, HOST, () => {
-  console.log(`Chronotheca media server running at http://${HOST}:${PORT}`)
+  initSavedFolderWatchers()
+  console.log(
+    `Chronotheca media server running at http://${HOST}:${PORT} (watching ${liveWatcher.getActiveCount()} folders)`,
+  )
 })

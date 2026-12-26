@@ -23,7 +23,7 @@ function startProcess(label, command, args) {
   return child
 }
 
-startProcess('server', nodeBin, ['server/index.js'])
+startProcess('server', nodeBin, ['--watch', '--watch-path=server', 'server/index.js'])
 startProcess('vite', nodeBin, [viteBin])
 
 function shutdown() {

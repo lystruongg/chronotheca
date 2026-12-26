@@ -329,6 +329,34 @@ export function Icon({ name, size = 18, className = '', filled = false }) {
           <path d="M3 10h18l-1.5 8a2 2 0 0 1-2 1.6H6.5a2 2 0 0 1-2-1.6L3 10Z" />
         </svg>
       )
+    case 'copy':
+      return (
+        <svg {...props}>
+          <rect x="9" y="9" width="12" height="12" rx="2.2" />
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+        </svg>
+      )
+    case 'panelLeft':
+      return (
+        <svg {...props}>
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <path d="M9 4v16" />
+        </svg>
+      )
+    case 'image':
+      return (
+        <svg {...props}>
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.5" />
+          <path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.1 0L6 19" />
+        </svg>
+      )
+    case 'command':
+      return (
+        <svg {...props}>
+          <path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z" />
+        </svg>
+      )
     default:
       return null
   }

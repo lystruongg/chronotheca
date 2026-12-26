@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api/client'
+import { BatchActionBar } from './components/BatchActionBar'
+import { BatchRenameModal } from './components/BatchRenameModal'
+import { CategoryPickerPopover } from './components/CategoryPickerPopover'
+import { ChronothecaLogo } from './components/ChronothecaLogo'
+import { CollectionHeroBanner, CollectionMiniCollage } from './components/CollectionHeroBanner'
 import { CollectionModal } from './components/CollectionModal'
+import { CommandPaletteModal } from './components/CommandPaletteModal'
+import { DeleteVideoModal } from './components/DeleteVideoModal'
+import { DuplicatesModal } from './components/DuplicatesModal'
 import { FilterPopover } from './components/FilterPopover'
 import { FolderScannerModal } from './components/FolderScannerModal'
 import { Icon } from './components/Icons'
 import { MiniPlayer } from './components/MiniPlayer'
+import { MoveToCollectionModal } from './components/MoveToCollectionModal'
 import { QuickEditModal } from './components/QuickEditModal'
 import { SeriesStackCard } from './components/SeriesStackCard'
+import { ShortcutsModal } from './components/ShortcutsModal'
 import { UploadModal } from './components/UploadModal'
 import { VideoCard } from './components/VideoCard'
 import { VideoPlayerModal } from './components/VideoPlayerModal'
@@ -19,7 +29,7 @@ import {
   groupVideosByTimeline,
 } from './utils/format'
 import { generateSampleVideo } from './utils/sampleGenerator'
-import { extractVideoAssets } from './utils/videoAnalyzer'
+import { computeBrowserHeadHash, extractVideoAssets } from './utils/videoAnalyzer'
 import './App.css'
 
 const NAV_ITEMS = [
@@ -37,8 +47,12 @@ export default function App() {
   const searchInputRef = useRef(null)
   const analyzingIdsRef = useRef(new Set())
   const sampleCounterRef = useRef(0)
+  const lastSelectedIdRef = useRef('')
 
   const [theme, setTheme] = useState(() => localStorage.getItem('chronotheca-theme') || 'light')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem('chronotheca-sidebar-collapsed') === '1',
+  )
 
   const [view, setView] = useState('all')
   const [selectedCollectionId, setSelectedCollectionId] = useState('')
@@ -54,8 +68,7 @@ export default function App() {
   const [categories, setCategories] = useState([])
   const [categoryCounts, setCategoryCounts] = useState({})
   const [scopeTotal, setScopeTotal] = useState(0)
-  const [showAddCategory, setShowAddCategory] = useState(false)
-  const [newCategoryName, setNewCategoryName] = useState('')
+  const [showCategoryPicker, setShowCategoryPicker] = useState(false)
 
   const [collectionTags, setCollectionTags] = useState([])
   const [selectedColTagIds, setSelectedColTagIds] = useState([])
@@ -66,6 +79,9 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [resolution, setResolution] = useState('all')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [watchStatus, setWatchStatus] = useState('all')
+  const [durationFilter, setDurationFilter] = useState('all')
   const [sort, setSort] = useState('recorded_desc')
   const [layout, setLayout] = useState('grid')
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -73,9 +89,6 @@ export default function App() {
   // Batch multi-select & drag reorder
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedVideoIds, setSelectedVideoIds] = useState([])
-  const [batchTargetColId, setBatchTargetColId] = useState('')
-  const [batchCategoryId, setBatchCategoryId] = useState('')
-  const [batchSeriesName, setBatchSeriesName] = useState('')
   const [draggingVideoId, setDraggingVideoId] = useState('')
   const [dragOverVideoId, setDragOverVideoId] = useState('')
 
@@ -94,18 +107,29 @@ export default function App() {
   const [collections, setCollections] = useState([])
   const [tags, setTags] = useState([])
   const [toolsInfo, setToolsInfo] = useState({ ffmpeg: false, ffprobe: false })
+  const [watcherCount, setWatcherCount] = useState(0)
   const [loading, setLoading] = useState(true)
   const [serverError, setServerError] = useState('')
 
   const [activeVideoId, setActiveVideoId] = useState(null)
   const [quickEditVideo, setQuickEditVideo] = useState(null)
+  const [batchDeleteVideos, setBatchDeleteVideos] = useState(null)
+  const [batchRenameVideos, setBatchRenameVideos] = useState(null)
+  const [moveVideosList, setMoveVideosList] = useState(null)
   const [showFilterPopover, setShowFilterPopover] = useState(false)
   const [rescanningFolders, setRescanningFolders] = useState(false)
+  const [pickingFiles, setPickingFiles] = useState(false)
   const [customPlayQueue, setCustomPlayQueue] = useState(null)
   const [miniSession, setMiniSession] = useState(null)
   const [showUpload, setShowUpload] = useState(false)
   const [showFolderScanner, setShowFolderScanner] = useState(false)
   const [showCollectionModal, setShowCollectionModal] = useState(false)
+  const [editingCollection, setEditingCollection] = useState(null)
+  const [showDuplicatesModal, setShowDuplicatesModal] = useState(false)
+  const [showCommandPalette, setShowCommandPalette] = useState(false)
+  const [showShortcuts, setShowShortcuts] = useState(false)
+  const [focusedVideoId, setFocusedVideoId] = useState('')
+  const [forceColPopoverVideoId, setForceColPopoverVideoId] = useState('')
   const [generatingSample, setGeneratingSample] = useState(false)
   const [windowDragging, setWindowDragging] = useState(false)
   const [bannerMsg, setBannerMsg] = useState('')
@@ -114,6 +138,10 @@ export default function App() {
     document.documentElement.dataset.theme = theme
     localStorage.setItem('chronotheca-theme', theme)
   }, [theme])
+
+  useEffect(() => {
+    localStorage.setItem('chronotheca-sidebar-collapsed', sidebarCollapsed ? '1' : '0')
+  }, [sidebarCollapsed])
 
   const notify = useCallback((msg) => {
     setBannerMsg(msg)
@@ -125,16 +153,17 @@ export default function App() {
     return () => clearTimeout(t)
   }, [searchQuery])
 
+  // Global Command Palette toggle (Ctrl+K / Cmd+K works anywhere except inside Cinema Player)
   useEffect(() => {
-    const onKey = (e) => {
-      const tag = e.target?.tagName?.toLowerCase()
-      if (e.key === '/' && !activeVideoId && tag !== 'input' && tag !== 'textarea') {
+    const onCmdK = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (activeVideoId) return
         e.preventDefault()
-        searchInputRef.current?.focus()
+        setShowCommandPalette((v) => !v)
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onCmdK)
+    return () => window.removeEventListener('keydown', onCmdK)
   }, [activeVideoId])
 
   const loadTaxonomy = useCallback(async () => {
@@ -149,6 +178,7 @@ export default function App() {
       setTags(tagRes.tags || [])
       setCategories(catRes.categories || [])
       if (healthRes.tools) setToolsInfo(healthRes.tools)
+      if (typeof healthRes.watcherCount === 'number') setWatcherCount(healthRes.watcherCount)
     } catch {
       // Handled by main fetchVideos error banner
     }
@@ -171,6 +201,9 @@ export default function App() {
       collectionTag: selectedCollectionId ? selectedColTagIds.join(',') : '',
       tagMode: selectedCollectionId && selectedColTagIds.length > 1 ? colTagMode : '',
       resolution,
+      status: statusFilter,
+      watchStatus,
+      durationFilter,
       sort: effectiveSort,
     })
   }, [
@@ -182,6 +215,9 @@ export default function App() {
     selectedColTagIds,
     colTagMode,
     resolution,
+    statusFilter,
+    watchStatus,
+    durationFilter,
     sort,
   ])
 
@@ -229,12 +265,42 @@ export default function App() {
         setTags(tagRes.tags || [])
         setCategories(catRes.categories || [])
         if (healthRes.tools) setToolsInfo(healthRes.tools)
+        if (typeof healthRes.watcherCount === 'number') setWatcherCount(healthRes.watcherCount)
       })
       .catch(() => {})
     return () => {
       cancelled = true
     }
   }, [])
+
+  // Subscribe to Server-Sent Events (SSE) for real-time Live Folder Watcher updates
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return
+    const es = new EventSource('/api/events')
+    es.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data)
+        if (msg.type === 'connected' && typeof msg.watcherCount === 'number') {
+          setWatcherCount(msg.watcherCount)
+        } else if (msg.type === 'video-added') {
+          refreshAll({ silent: true })
+          notify(
+            msg.folderName
+              ? `Tự động thêm video mới từ "${msg.folderName}": ${msg.title}`
+              : `Tự động thêm video mới: ${msg.title}`,
+          )
+        } else if (msg.type === 'video-renamed') {
+          refreshAll({ silent: true })
+          notify(`Phát hiện đổi tên trên máy: "${msg.oldTitle}" → "${msg.newTitle}"`)
+        } else if (msg.type === 'video-missing') {
+          refreshAll({ silent: true })
+        }
+      } catch {
+        // Ignore malformed SSE packets
+      }
+    }
+    return () => es.close()
+  }, [notify, refreshAll])
 
   useEffect(() => {
     let cancelled = false
@@ -307,7 +373,14 @@ export default function App() {
     }
   }, [videos])
 
+  const clearSelection = useCallback(() => {
+    setSelectedVideoIds([])
+    setSelectionMode(false)
+    lastSelectedIdRef.current = ''
+  }, [])
+
   const openCollection = (colId) => {
+    clearSelection()
     setSelectedCollectionId(colId)
     setSelectedTagId('')
     setSelectedCategoryId('all')
@@ -321,6 +394,7 @@ export default function App() {
   }
 
   const openNavView = (navId) => {
+    clearSelection()
     setView(navId)
     setSelectedCollectionId('')
     setSelectedTagId('')
@@ -331,21 +405,27 @@ export default function App() {
     setSidebarOpen(false)
   }
 
-  const handleToggleFavorite = async (video) => {
-    const { video: updated } = await api.updateVideo(video.id, {
-      isFavorite: !video.isFavorite,
-    })
-    setVideos((prev) => prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)))
-    loadVideos()
-  }
+  const handleToggleFavorite = useCallback(
+    async (video) => {
+      const { video: updated } = await api.updateVideo(video.id, {
+        isFavorite: !video.isFavorite,
+      })
+      setVideos((prev) => prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)))
+      loadVideos()
+    },
+    [loadVideos],
+  )
 
-  const handleToggleWatchLater = async (video) => {
-    const { video: updated } = await api.updateVideo(video.id, {
-      watchLater: !video.watchLater,
-    })
-    setVideos((prev) => prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)))
-    loadVideos()
-  }
+  const handleToggleWatchLater = useCallback(
+    async (video) => {
+      const { video: updated } = await api.updateVideo(video.id, {
+        watchLater: !video.watchLater,
+      })
+      setVideos((prev) => prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)))
+      loadVideos()
+    },
+    [loadVideos],
+  )
 
   const handleDeleteCollection = async (col) => {
     await api.deleteCollection(col.id)
@@ -358,16 +438,24 @@ export default function App() {
     notify(`Đã xóa bộ sưu tập "${col.name}"`)
   }
 
-  const handleCreateCustomCategory = async (e) => {
-    e.preventDefault()
-    const clean = newCategoryName.trim()
+  const handleCreateCustomCategory = async ({ name, color }) => {
+    const clean = (name || '').trim()
     if (!clean) return
-    const color = TAG_PASTELS[categories.length % TAG_PASTELS.length]
-    const res = await api.createCategory({ name: clean, shortLabel: clean, color })
+    const nextColor = color || TAG_PASTELS[categories.length % TAG_PASTELS.length]
+    const res = await api.createCategory({ name: clean, shortLabel: clean, color: nextColor })
     setCategories(res.categories || [])
-    setNewCategoryName('')
-    setShowAddCategory(false)
     notify(`Đã thêm loại hình "${clean}"`)
+  }
+
+  const handleDeleteCustomCategory = async (cat) => {
+    if (!cat || cat.isBuiltin) return
+    const res = await api.deleteCategory(cat.id)
+    setCategories(res.categories || [])
+    if (selectedCategoryId === cat.id) {
+      setSelectedCategoryId('all')
+    }
+    await loadVideos({ silent: true })
+    notify(`Đã xóa loại hình "${cat.name}" (video liên quan chuyển về Khác)`)
   }
 
   const handleCreateCollectionTag = async (e) => {
@@ -395,47 +483,88 @@ export default function App() {
     )
   }
 
-  const handleToggleSelectVideo = (vid) => {
+  const displayedVideos = useMemo(() => {
+    if (!activeSeriesName) return videos
+    const target = activeSeriesName.toLowerCase()
+    return videos.filter((v) => (v.seriesName || '').trim().toLowerCase() === target)
+  }, [videos, activeSeriesName])
+
+  // Always intersect selection with currently visible videos so hidden items can never be acted on
+  const effectiveSelectedIds = useMemo(() => {
+    if (selectedVideoIds.length === 0) return []
+    const visibleSet = new Set(displayedVideos.map((v) => v.id))
+    return selectedVideoIds.filter((id) => visibleSet.has(id))
+  }, [selectedVideoIds, displayedVideos])
+
+  const handleToggleSelectVideo = (vid, isShift = false) => {
     setSelectionMode(true)
-    setSelectedVideoIds((prev) =>
-      prev.includes(vid) ? prev.filter((id) => id !== vid) : [...prev, vid],
-    )
-  }
-
-  const handleBatchAddToCollection = async () => {
-    if (!batchTargetColId || selectedVideoIds.length === 0) return
-    await api.batchAddVideosToCollection(batchTargetColId, selectedVideoIds)
-    const col = collections.find((c) => c.id === batchTargetColId)
-    setSelectedVideoIds([])
-    setSelectionMode(false)
-    await refreshAll()
-    notify(`Đã thêm ${selectedVideoIds.length} video vào "${col?.name || 'bộ sưu tập'}"`)
-  }
-
-  const handleBatchUpdateMeta = async () => {
-    if (selectedVideoIds.length === 0 || (!batchCategoryId && !batchSeriesName.trim())) return
-    const payload = { videoIds: selectedVideoIds }
-    if (batchCategoryId) payload.categoryId = batchCategoryId
-    if (batchSeriesName.trim()) payload.seriesName = batchSeriesName.trim()
-    await api.batchUpdateVideos(payload)
-    setSelectedVideoIds([])
-    setBatchCategoryId('')
-    setBatchSeriesName('')
-    setSelectionMode(false)
-    await refreshAll()
-    notify(`Đã cập nhật loại hình / series cho ${payload.videoIds.length} video`)
-  }
-
-  const handleBatchDelete = async () => {
-    if (selectedVideoIds.length === 0) return
-    for (const vid of selectedVideoIds) {
-      await api.deleteVideo(vid).catch(() => {})
+    if (isShift && lastSelectedIdRef.current && lastSelectedIdRef.current !== vid) {
+      const order = displayedVideos.map((v) => v.id)
+      const from = order.indexOf(lastSelectedIdRef.current)
+      const to = order.indexOf(vid)
+      if (from !== -1 && to !== -1) {
+        const [start, end] = from < to ? [from, to] : [to, from]
+        const rangeIds = order.slice(start, end + 1)
+        setSelectedVideoIds((prev) => Array.from(new Set([...prev, ...rangeIds])))
+        lastSelectedIdRef.current = vid
+        return
+      }
     }
-    const count = selectedVideoIds.length
-    setSelectedVideoIds([])
-    setSelectionMode(false)
-    await refreshAll()
-    notify(`Đã xóa ${count} video khỏi thư viện`)
+
+    setSelectedVideoIds((prev) => {
+      const next = prev.includes(vid) ? prev.filter((id) => id !== vid) : [...prev, vid]
+      if (next.length === 0) setSelectionMode(false)
+      return next
+    })
+    lastSelectedIdRef.current = vid
+  }
+
+  const handleToggleSelectSeries = (seriesIds) => {
+    setSelectionMode(true)
+    setSelectedVideoIds((prev) => {
+      const allAlready = seriesIds.every((id) => prev.includes(id))
+      const next = allAlready
+        ? prev.filter((id) => !seriesIds.includes(id))
+        : Array.from(new Set([...prev, ...seriesIds]))
+      if (next.length === 0) setSelectionMode(false)
+      return next
+    })
+  }
+
+  const handleBatchDelete = () => {
+    if (effectiveSelectedIds.length === 0) return
+    const selectedSet = new Set(effectiveSelectedIds)
+    const list = displayedVideos.filter((v) => selectedSet.has(v.id))
+    if (list.length > 0) {
+      if (miniSession && selectedSet.has(miniSession.video.id)) {
+        setMiniSession(null)
+      }
+      setBatchDeleteVideos(list)
+    }
+  }
+
+  const handleBatchRename = () => {
+    if (effectiveSelectedIds.length === 0) return
+    const selectedSet = new Set(effectiveSelectedIds)
+    const list = displayedVideos.filter((v) => selectedSet.has(v.id))
+    if (list.length > 0) {
+      if (miniSession && selectedSet.has(miniSession.video.id)) {
+        setMiniSession(null)
+      }
+      setBatchRenameVideos(list)
+    }
+  }
+
+  const handleBatchMove = () => {
+    if (effectiveSelectedIds.length === 0) return
+    const selectedSet = new Set(effectiveSelectedIds)
+    const list = displayedVideos.filter((v) => selectedSet.has(v.id))
+    if (list.length > 0) {
+      if (miniSession && selectedSet.has(miniSession.video.id)) {
+        setMiniSession(null)
+      }
+      setMoveVideosList(list)
+    }
   }
 
   const canDragReorder =
@@ -526,6 +655,37 @@ export default function App() {
     }
   }
 
+  const handlePickNativeFiles = async () => {
+    if (pickingFiles) return
+    setPickingFiles(true)
+    try {
+      const targetCol = collections.find((c) => c.id === selectedCollectionId) || null
+      const res = await api.pickNativeVideoFiles({
+        collectionId: targetCol?.id || '',
+      })
+      if (res.cancelled) return
+      await refreshAll()
+      const total = (res.added || 0) + (res.upgraded || 0)
+      if (total > 0) {
+        notify(
+          targetCol
+            ? `Đã liên kết trực tiếp ${total} video vào "${targetCol.name}" (không sao chép)`
+            : `Đã liên kết trực tiếp ${total} video từ máy (không sao chép)`,
+        )
+      } else if (res.skipped > 0) {
+        notify(
+          targetCol
+            ? `Các video đã có sẵn — đã gắn vào "${targetCol.name}"`
+            : 'Các video này đã có trong thư viện',
+        )
+      }
+    } catch (err) {
+      notify(err.message || 'Không thể mở hộp thoại chọn video')
+    } finally {
+      setPickingFiles(false)
+    }
+  }
+
   const handleDirectDrop = async (e) => {
     e.preventDefault()
     setWindowDragging(false)
@@ -536,47 +696,219 @@ export default function App() {
     if (files.length === 0) return
 
     const targetCol = collections.find((c) => c.id === selectedCollectionId) || null
-    notify(
-      targetCol
-        ? `Đang nhập ${files.length} video vào "${targetCol.name}"...`
-        : `Đang nhập ${files.length} video...`,
-    )
-    let count = 0
+    notify(`Đang định vị ${files.length} tệp gốc trên máy tính...`)
+    let linkedCount = 0
+    let unmatchedNames = []
     for (const file of files) {
       try {
-        const res = await api.uploadVideoFile(file)
-        if (targetCol && res.video?.id) {
-          await api.addVideoToCollection(targetCol.id, res.video.id).catch(() => {})
-        }
-        if (!res.duplicate) {
-          count += 1
-          const assets = await extractVideoAssets(file).catch(() => null)
-          if (assets) await api.saveAssets(res.video.id, assets).catch(() => {})
+        const headHash = await computeBrowserHeadHash(file)
+        const resolved = await api.resolveLocalVideo({
+          filename: file.name,
+          fileSize: file.size,
+          headHash,
+          collectionId: targetCol?.id || '',
+        })
+        if (resolved.resolved && resolved.video) {
+          linkedCount += 1
+          if (!resolved.duplicate) {
+            const assets = await extractVideoAssets(file).catch(() => null)
+            if (assets) await api.saveAssets(resolved.video.id, assets).catch(() => {})
+          }
+        } else {
+          unmatchedNames.push(file.name)
         }
       } catch {
-        // Continue with remaining files
+        unmatchedNames.push(file.name)
       }
     }
-    await refreshAll()
-    if (count > 0) {
+    if (linkedCount > 0) await refreshAll()
+    if (unmatchedNames.length > 0) {
+      notify(
+        `Không tự tìm thấy đường dẫn gốc của ${unmatchedNames.length} tệp ngoài Downloads/Videos — hãy bấm "Chọn video từ máy" để liên kết không sao chép`,
+      )
+      setShowUpload(true)
+    } else if (linkedCount > 0) {
       notify(
         targetCol
-          ? `Đã thêm ${count} video vào "${targetCol.name}"`
-          : `Đã thêm ${count} video vào Chronotheca`,
+          ? `Đã liên kết trực tiếp ${linkedCount} video vào "${targetCol.name}" (không sao chép)`
+          : `Đã liên kết trực tiếp ${linkedCount} video từ máy (không sao chép)`,
       )
-    } else if (targetCol) {
-      notify(`Đã gắn các video này vào "${targetCol.name}"`)
-    } else {
-      notify('Các video này đã có trong thư viện')
     }
   }
 
-  // Filter down to active Series stack when drilled into a series
-  const displayedVideos = useMemo(() => {
-    if (!activeSeriesName) return videos
-    const target = activeSeriesName.toLowerCase()
-    return videos.filter((v) => (v.seriesName || '').trim().toLowerCase() === target)
-  }, [videos, activeSeriesName])
+  // Rich List-Level Keyboard Navigation & Quick Curation Shortcuts
+  // J/K/Arrows navigate cards, Enter plays, E edits, C assigns collection, F favorite, W watch later, Del deletes, ? help, [ sidebar
+  useEffect(() => {
+    const focusVideoByIndex = (nextIdx) => {
+      if (displayedVideos.length === 0) return
+      const clamped = (nextIdx + displayedVideos.length) % displayedVideos.length
+      const nextVid = displayedVideos[clamped]
+      setFocusedVideoId(nextVid.id)
+      setForceColPopoverVideoId('')
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`[data-video-id="${CSS.escape(nextVid.id)}"]`)
+        el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      })
+    }
+
+    const onGlobalKeys = (e) => {
+      if (
+        activeVideoId ||
+        quickEditVideo ||
+        batchDeleteVideos ||
+        batchRenameVideos ||
+        moveVideosList ||
+        showUpload ||
+        showFolderScanner ||
+        showCollectionModal ||
+        editingCollection ||
+        showDuplicatesModal ||
+        showCommandPalette ||
+        showShortcuts
+      ) {
+        return
+      }
+      const tag = e.target?.tagName?.toLowerCase()
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) {
+        return
+      }
+
+      const key = e.key
+      const lower = key.toLowerCase()
+
+      if ((e.ctrlKey || e.metaKey) && lower === 'a') {
+        if (displayedVideos.length > 0) {
+          e.preventDefault()
+          setSelectionMode(true)
+          setSelectedVideoIds(displayedVideos.map((v) => v.id))
+        }
+        return
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+
+      if (key === '/') {
+        e.preventDefault()
+        searchInputRef.current?.focus()
+        return
+      }
+      if (key === '?') {
+        e.preventDefault()
+        setShowShortcuts(true)
+        return
+      }
+      if (key === '[') {
+        e.preventDefault()
+        setSidebarCollapsed((v) => !v)
+        return
+      }
+      if (key === 'Escape') {
+        if (forceColPopoverVideoId) {
+          setForceColPopoverVideoId('')
+        } else if (selectionMode || selectedVideoIds.length > 0) {
+          clearSelection()
+        } else if (focusedVideoId) {
+          setFocusedVideoId('')
+        }
+        return
+      }
+
+      if (displayedVideos.length === 0) return
+
+      const currentIdx = displayedVideos.findIndex((v) => v.id === focusedVideoId)
+      const targetVideo =
+        (currentIdx >= 0 ? displayedVideos[currentIdx] : null) ||
+        (effectiveSelectedIds.length === 1
+          ? displayedVideos.find((v) => v.id === effectiveSelectedIds[0])
+          : null)
+
+      if (lower === 'j' || key === 'ArrowRight' || key === 'ArrowDown') {
+        e.preventDefault()
+        focusVideoByIndex(currentIdx < 0 ? 0 : currentIdx + 1)
+        return
+      }
+      if (lower === 'k' || key === 'ArrowLeft' || key === 'ArrowUp') {
+        e.preventDefault()
+        focusVideoByIndex(currentIdx < 0 ? displayedVideos.length - 1 : currentIdx - 1)
+        return
+      }
+
+      if (!targetVideo) return
+
+      if (key === 'Enter') {
+        e.preventDefault()
+        setMiniSession(null)
+        setCustomPlayQueue(null)
+        setActiveVideoId(targetVideo.id)
+      } else if (lower === 'e') {
+        e.preventDefault()
+        if (miniSession?.video?.id === targetVideo.id) setMiniSession(null)
+        setQuickEditVideo(targetVideo)
+      } else if (lower === 'c') {
+        e.preventDefault()
+        setForceColPopoverVideoId((cur) => (cur === targetVideo.id ? '' : targetVideo.id))
+        requestAnimationFrame(() => {
+          const el = document.querySelector(`[data-video-id="${CSS.escape(targetVideo.id)}"]`)
+          el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+        })
+      } else if (lower === 'f') {
+        e.preventDefault()
+        handleToggleFavorite(targetVideo)
+        notify(
+          targetVideo.isFavorite
+            ? `Đã bỏ yêu thích "${targetVideo.title}"`
+            : `Đã thêm "${targetVideo.title}" vào Yêu thích`,
+        )
+      } else if (lower === 'w') {
+        e.preventDefault()
+        handleToggleWatchLater(targetVideo)
+        notify(
+          targetVideo.watchLater
+            ? `Đã bỏ "${targetVideo.title}" khỏi Xem sau`
+            : `Đã lưu "${targetVideo.title}" vào Xem sau`,
+        )
+      } else if (key === 'Delete' || key === 'Backspace') {
+        e.preventDefault()
+        if (effectiveSelectedIds.length > 0) {
+          const selectedSet = new Set(effectiveSelectedIds)
+          const list = displayedVideos.filter((v) => selectedSet.has(v.id))
+          if (list.length > 0) {
+            if (miniSession && selectedSet.has(miniSession.video.id)) setMiniSession(null)
+            setBatchDeleteVideos(list)
+          }
+        } else {
+          if (miniSession?.video?.id === targetVideo.id) setMiniSession(null)
+          setBatchDeleteVideos([targetVideo])
+        }
+      }
+    }
+    window.addEventListener('keydown', onGlobalKeys)
+    return () => window.removeEventListener('keydown', onGlobalKeys)
+  }, [
+    activeVideoId,
+    batchDeleteVideos,
+    batchRenameVideos,
+    clearSelection,
+    displayedVideos,
+    editingCollection,
+    effectiveSelectedIds,
+    focusedVideoId,
+    forceColPopoverVideoId,
+    handleToggleFavorite,
+    handleToggleWatchLater,
+    miniSession,
+    moveVideosList,
+    notify,
+    quickEditVideo,
+    selectedVideoIds.length,
+    selectionMode,
+    showCollectionModal,
+    showCommandPalette,
+    showDuplicatesModal,
+    showFolderScanner,
+    showShortcuts,
+    showUpload,
+  ])
 
   const timelineGroups = useMemo(() => groupVideosByTimeline(displayedVideos), [displayedVideos])
   const collectionGroups = useMemo(() => groupVideosByCollection(displayedVideos), [displayedVideos])
@@ -588,16 +920,31 @@ export default function App() {
   const activeCollection = collections.find((c) => c.id === selectedCollectionId) || null
   const activeTag = tags.find((t) => t.id === selectedTagId)
 
-  // Inside a collection, show only categories that actually have videos (plus currently selected) to keep tabs ultra clean!
-  // In Global List, show all categories with counts so users can jump immediately.
-  const visibleCategoryTabs = useMemo(() => {
-    if (activeCollection) {
-      return categories.filter(
-        (c) => (categoryCounts[c.id] || 0) > 0 || c.id === selectedCategoryId,
-      )
+  // Keep the primary Category Bar always sleek (1 single row even with 100+ categories):
+  // Show top 6 populated categories sorted by count (putting 'other' last), always keeping the selected category visible.
+  const MAX_QUICK_CATS = 6
+  const quickCategoryTabs = useMemo(() => {
+    const populated = categories
+      .filter((c) => (categoryCounts[c.id] || 0) > 0)
+      .sort((a, b) => {
+        if (a.id === 'other' && b.id !== 'other') return 1
+        if (b.id === 'other' && a.id !== 'other') return -1
+        const diff = (categoryCounts[b.id] || 0) - (categoryCounts[a.id] || 0)
+        if (diff !== 0) return diff
+        return a.name.localeCompare(b.name, 'vi')
+      })
+
+    const top = populated.slice(0, MAX_QUICK_CATS)
+    if (selectedCategoryId !== 'all' && !top.some((c) => c.id === selectedCategoryId)) {
+      const selectedCat = categories.find((c) => c.id === selectedCategoryId)
+      if (selectedCat) {
+        return [selectedCat, ...top.slice(0, MAX_QUICK_CATS - 1)]
+      }
     }
-    return categories
-  }, [activeCollection, categories, categoryCounts, selectedCategoryId])
+    return top
+  }, [categories, categoryCounts, selectedCategoryId])
+
+  const hiddenCategoryCount = Math.max(0, categories.length - quickCategoryTabs.length)
 
   const pageTitle = activeSeriesName
     ? activeSeriesName
@@ -623,17 +970,47 @@ export default function App() {
       collections={collections}
       activeCollectionId={selectedCollectionId}
       collectionTags={collectionTags}
+      activeTagId={selectedTagId}
+      selectedColTagIds={selectedColTagIds}
       selectionMode={selectionMode}
       isSelected={selectedVideoIds.includes(video.id)}
+      isFocused={focusedVideoId === video.id}
+      forceOpenCollection={forceColPopoverVideoId === video.id}
       draggable={canDragReorder}
       isDragOver={dragOverVideoId === video.id}
       onToggleSelect={handleToggleSelectVideo}
+      onFocusCard={(vid) => setFocusedVideoId(vid)}
+      onCloseForceCollection={() => setForceColPopoverVideoId('')}
+      onClickTag={(tagId) => {
+        clearSelection()
+        setSelectedCollectionId('')
+        setSelectedColTagIds([])
+        setActiveSeriesName('')
+        setSelectedTagId((cur) => (cur === tagId ? '' : tagId))
+      }}
+      onClickCollectionTag={toggleColTagFilter}
+      onOpenSeries={(seriesName) => {
+        clearSelection()
+        setActiveSeriesName(seriesName)
+      }}
+      onInlineRenamed={(updated, msg) => {
+        if (updated) {
+          setVideos((prev) =>
+            prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)),
+          )
+          loadVideos({ silent: true })
+        }
+        if (msg) notify(msg)
+      }}
       onOpen={(v) => {
         setMiniSession(null)
         setCustomPlayQueue(null)
         setActiveVideoId(v.id)
       }}
-      onQuickEdit={(v) => setQuickEditVideo(v)}
+      onQuickEdit={(v) => {
+        if (miniSession?.video?.id === v.id) setMiniSession(null)
+        setQuickEditVideo(v)
+      }}
       onOpenCollection={openCollection}
       onToggleFavorite={handleToggleFavorite}
       onToggleWatchLater={handleToggleWatchLater}
@@ -646,6 +1023,10 @@ export default function App() {
       onCollectionsChanged={(msg) => {
         refreshAll()
         if (msg) notify(msg)
+      }}
+      onRequestMoveVideo={(vidObj) => {
+        if (miniSession?.video?.id === vidObj.id) setMiniSession(null)
+        setMoveVideosList([vidObj])
       }}
       onCollectionTagsUpdated={(vid, res) => {
         setVideos((prev) =>
@@ -668,18 +1049,36 @@ export default function App() {
   )
 
   const renderItemsGrid = (list) => {
-    const shouldStack = stackSeries && !activeSeriesName && !selectionMode
+    const shouldStack = stackSeries && !activeSeriesName
     const items = shouldStack ? buildSeriesStacks(list) : list.map((v) => ({ type: 'video', key: v.id, video: v }))
 
     return (
       <div className={layout === 'list' ? 'video-list' : 'video-grid'}>
+        {layout === 'list' && items.length > 0 && (
+          <div className="video-list-header" aria-hidden="true">
+            <span />
+            <span />
+            <span>Video</span>
+            <span>Loại hình</span>
+            <span className="is-center">Chất lượng</span>
+            <span className="is-right">Ngày ghi</span>
+            <span className="is-right">Dung lượng</span>
+            <span className="is-right">Thao tác</span>
+          </div>
+        )}
         {items.map((entry) =>
           entry.type === 'series' ? (
             <SeriesStackCard
               key={entry.key}
               stack={entry}
               layout={layout}
-              onOpenSeries={(stack) => setActiveSeriesName(stack.seriesName)}
+              selectionMode={selectionMode}
+              selectedIds={selectedVideoIds}
+              onToggleSelectSeries={handleToggleSelectSeries}
+              onOpenSeries={(stack) => {
+                clearSelection()
+                setActiveSeriesName(stack.seriesName)
+              }}
               onPlayAll={(seriesVideos) => playQueue(seriesVideos)}
             />
           ) : (
@@ -690,9 +1089,35 @@ export default function App() {
     )
   }
 
+  const activeFilterCount =
+    (statusFilter !== 'all' ? 1 : 0) +
+    (watchStatus !== 'all' ? 1 : 0) +
+    (durationFilter !== 'all' ? 1 : 0) +
+    (resolution !== 'all' ? 1 : 0) +
+    (groupBy !== 'none' ? 1 : 0)
+
+  const STATUS_LABELS = {
+    needs_attention: 'Cần chỉnh sửa',
+    uncategorized: 'Chưa chọn loại',
+    untagged: 'Chưa gắn tag',
+    no_collection: 'Chưa vào bộ sưu tập',
+    unsynced: 'Chưa lưu tệp gốc',
+    no_series: 'Chưa có Series',
+  }
+  const WATCH_LABELS = {
+    unwatched: 'Chưa xem',
+    in_progress: 'Đang xem dở',
+    completed: 'Đã xem xong',
+  }
+  const DURATION_LABELS = {
+    short: 'Ngắn (< 5p)',
+    medium: 'Vừa (5–30p)',
+    long: 'Dài (> 30p)',
+  }
+
   return (
     <div
-      className="app-shell"
+      className={`app-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}
       onDragOver={(e) => {
         if (!draggingVideoId && e.dataTransfer?.types?.includes('Files')) {
           e.preventDefault()
@@ -715,17 +1140,30 @@ export default function App() {
       )}
 
       {/* Left Archival Sidebar */}
-      <aside className={`sidebar ${sidebarOpen ? 'is-open' : ''}`}>
+      <aside className={`sidebar ${sidebarOpen ? 'is-open' : ''} ${sidebarCollapsed ? 'is-collapsed' : ''}`}>
         <div className="brand-header">
-          <div className="brand-mark">
-            <span className="brand-glyph">
-              <Icon name="play" size={14} />
-            </span>
-            <div>
+          <div
+            className="brand-mark"
+            title={sidebarCollapsed ? 'Mở rộng Sidebar ([)' : 'Chronotheca'}
+            onClick={() => {
+              if (sidebarCollapsed) setSidebarCollapsed(false)
+            }}
+            style={sidebarCollapsed ? { cursor: 'pointer' } : undefined}
+          >
+            <ChronothecaLogo size={sidebarCollapsed ? 34 : 38} />
+            <div className="brand-text">
               <h1>CHRONOTHECA</h1>
               <span>Kho lưu trữ &amp; chiếu video</span>
             </div>
           </div>
+          <button
+            type="button"
+            className="icon-btn desktop-only sidebar-collapse-btn"
+            onClick={() => setSidebarCollapsed((v) => !v)}
+            title={sidebarCollapsed ? 'Mở rộng Sidebar ([)' : 'Thu gọn Sidebar ([)'}
+          >
+            <Icon name="panelLeft" size={16} />
+          </button>
           <button
             type="button"
             className="icon-btn mobile-only"
@@ -736,15 +1174,26 @@ export default function App() {
         </div>
 
         <div className="sidebar-cta">
+          <button
+            type="button"
+            className="btn btn-primary full-width"
+            onClick={handlePickNativeFiles}
+            disabled={pickingFiles}
+            title="Chọn video trực tiếp từ Downloads hoặc bất kỳ đâu trên máy (liên kết trực tiếp, không sao chép)"
+          >
+            <Icon name="folderOpen" size={16} />
+            <span className="sidebar-label">{pickingFiles ? 'Đang mở hộp thoại...' : 'Nhập video từ máy'}</span>
+          </button>
           <div className="sidebar-cta-row">
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-secondary"
               style={{ flex: 1 }}
               onClick={() => setShowFolderScanner(true)}
-              title="Liên kết trực tiếp thư mục video gốc trên máy — không nhân đôi dung lượng"
+              title="Quét và liên kết nguyên thư mục video trên máy"
             >
-              <Icon name="folder" size={16} /> Quét thư mục máy
+              <Icon name="folder" size={16} />
+              <span className="sidebar-label">Quét thư mục</span>
             </button>
             <button
               type="button"
@@ -756,9 +1205,6 @@ export default function App() {
               <Icon name="refresh" size={16} />
             </button>
           </div>
-          <button type="button" className="btn btn-secondary full-width" onClick={() => setShowUpload(true)}>
-            <Icon name="upload" size={16} /> Tải video lên
-          </button>
         </div>
 
         <nav className="sidebar-nav">
@@ -781,14 +1227,27 @@ export default function App() {
                 key={item.id}
                 type="button"
                 className={`nav-item ${active ? 'is-active' : ''}`}
+                title={item.label}
                 onClick={() => openNavView(item.id)}
               >
                 <Icon name={item.icon} size={17} />
-                <span>{item.label}</span>
+                <span className="sidebar-label">{item.label}</span>
                 {count !== null && count > 0 && <em className="nav-badge">{count}</em>}
               </button>
             )
           })}
+          <button
+            type="button"
+            className="nav-item"
+            title="Quét trùng lặp"
+            onClick={() => {
+              setShowDuplicatesModal(true)
+              setSidebarOpen(false)
+            }}
+          >
+            <Icon name="copy" size={17} />
+            <span className="sidebar-label">Quét trùng lặp</span>
+          </button>
         </nav>
 
         <div className="sidebar-section">
@@ -821,20 +1280,46 @@ export default function App() {
                   <button
                     type="button"
                     className={`nav-item ${selectedCollectionId === col.id ? 'is-active' : ''}`}
+                    title={
+                      col.linkedFolderPath
+                        ? `${col.name} (${col.videoCount} video) • Thư mục: ${col.linkedFolderPath}`
+                        : `${col.name} (${col.videoCount} video)`
+                    }
                     onClick={() => openCollection(col.id)}
                   >
                     <span className="col-dot" style={{ background: col.color }} />
-                    <span className="truncate">{col.name}</span>
+                    <span className="truncate sidebar-label">{col.name}</span>
+                    {col.linkedFolderPath && (
+                      <span className="nav-folder-dot sidebar-label" title={col.linkedFolderPath}>
+                        <Icon name="folder" size={11} />
+                      </span>
+                    )}
                     <em className="nav-badge">{col.videoCount}</em>
                   </button>
-                  <button
-                    type="button"
-                    className="nav-item-del"
-                    title="Xóa bộ sưu tập"
-                    onClick={() => handleDeleteCollection(col)}
-                  >
-                    <Icon name="trash" size={13} />
-                  </button>
+                  <div className="nav-item-actions">
+                    <button
+                      type="button"
+                      className="nav-item-act"
+                      title="Chỉnh sửa tên & màu bộ sưu tập"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setEditingCollection(col)
+                      }}
+                    >
+                      <Icon name="edit" size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="nav-item-act is-danger"
+                      title="Xóa bộ sưu tập"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        handleDeleteCollection(col)
+                      }}
+                    >
+                      <Icon name="trash" size={13} />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -871,9 +1356,15 @@ export default function App() {
               <span>Kho lưu trữ cục bộ</span>
               <span
                 className="engine-pill"
-                title={toolsInfo.ffmpeg ? 'Có FFmpeg' : 'MP4 Native + Web Engine'}
+                title={
+                  watcherCount > 0
+                    ? `Đang theo dõi tự động ${watcherCount} thư mục theo thời gian thực`
+                    : toolsInfo.ffmpeg
+                      ? 'Có FFmpeg'
+                      : 'MP4 Native + Web Engine'
+                }
               >
-                {toolsInfo.ffmpeg ? 'FFmpeg' : 'MP4 Native'}
+                {watcherCount > 0 ? `● Live (${watcherCount})` : toolsInfo.ffmpeg ? 'FFmpeg' : 'MP4 Native'}
               </span>
             </div>
             <div className="vault-stats-grid">
@@ -917,7 +1408,7 @@ export default function App() {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
-              {searchQuery && (
+              {searchQuery ? (
                 <button
                   type="button"
                   className="search-clear"
@@ -926,44 +1417,93 @@ export default function App() {
                 >
                   ×
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  className="cmd-trigger-pill"
+                  onClick={() => setShowCommandPalette(true)}
+                  title="Mở Command Palette nhảy nhanh (Ctrl+K)"
+                >
+                  Ctrl K
+                </button>
               )}
             </div>
           </div>
 
           <div className="topbar-right">
+            {view !== 'timeline' && (
+              <select
+                className="toolbar-select topbar-sort-select"
+                value={sort}
+                onChange={(e) => setSort(e.target.value)}
+                aria-label="Sắp xếp video"
+                title="Sắp xếp danh sách video"
+              >
+                {selectedCollectionId && (
+                  <option value="collection_order">Thứ tự tùy chỉnh (kéo thả)</option>
+                )}
+                <option value="recorded_desc">Ngày ghi: Mới → Cũ</option>
+                <option value="recorded_asc">Ngày ghi: Cũ → Mới</option>
+                <option value="created_desc">Nhập kho: Mới nhất</option>
+                <option value="created_asc">Nhập kho: Cũ nhất</option>
+                <option value="updated_desc">Vừa chỉnh sửa gần nhất</option>
+                <option value="title_asc">Tên: A → Z</option>
+                <option value="title_desc">Tên: Z → A</option>
+                <option value="duration_desc">Thời lượng: Dài → Ngắn</option>
+                <option value="duration_asc">Thời lượng: Ngắn → Dài</option>
+                <option value="size_desc">Dung lượng: Lớn → Nhỏ</option>
+                <option value="size_asc">Dung lượng: Nhỏ → Lớn</option>
+                <option value="rating_desc">Đánh giá cao nhất</option>
+                <option value="watch_count_desc">Xem nhiều nhất</option>
+              </select>
+            )}
+
             <div className="popover-anchor">
               <button
                 type="button"
                 className={`btn btn-sm ${
-                  showFilterPopover ||
-                  groupBy !== 'none' ||
-                  resolution !== 'all' ||
-                  (sort !== 'recorded_desc' && sort !== 'collection_order')
-                    ? 'btn-rose'
-                    : 'btn-secondary'
+                  showFilterPopover || activeFilterCount > 0 ? 'btn-rose' : 'btn-secondary'
                 }`}
                 onClick={() => setShowFilterPopover((v) => !v)}
-                title="Bộ lọc, sắp xếp và cách nhóm danh sách"
+                title="Bộ lọc tình trạng chỉnh sửa, trạng thái xem, thời lượng và cách nhóm"
               >
                 <Icon name="sliders" size={15} /> Bộ lọc
+                {activeFilterCount > 0 && <em className="filter-btn-badge">{activeFilterCount}</em>}
               </button>
               {showFilterPopover && (
                 <FilterPopover
                   showGroupBy={!activeCollection && view !== 'timeline' && !activeSeriesName}
-                  showSort={view !== 'timeline'}
-                  inCollection={Boolean(selectedCollectionId)}
-                  groupBy={groupBy}
+                  statusFilter={statusFilter}
+                  watchStatus={watchStatus}
+                  durationFilter={durationFilter}
                   resolution={resolution}
-                  sort={sort}
+                  groupBy={groupBy}
                   stackSeries={stackSeries}
+                  onChangeStatus={(val) => {
+                    clearSelection()
+                    setStatusFilter(val)
+                  }}
+                  onChangeWatchStatus={(val) => {
+                    clearSelection()
+                    setWatchStatus(val)
+                  }}
+                  onChangeDuration={(val) => {
+                    clearSelection()
+                    setDurationFilter(val)
+                  }}
+                  onChangeResolution={(val) => {
+                    clearSelection()
+                    setResolution(val)
+                  }}
                   onChangeGroupBy={setGroupBy}
-                  onChangeResolution={setResolution}
-                  onChangeSort={setSort}
                   onToggleStackSeries={() => setStackSeries((v) => !v)}
                   onReset={() => {
-                    setGroupBy('none')
+                    clearSelection()
+                    setStatusFilter('all')
+                    setWatchStatus('all')
+                    setDurationFilter('all')
                     setResolution('all')
-                    setSort(selectedCollectionId ? 'collection_order' : 'recorded_desc')
+                    setGroupBy('none')
                     setStackSeries(true)
                   }}
                   onClose={() => setShowFilterPopover(false)}
@@ -1005,6 +1545,15 @@ export default function App() {
             <button
               type="button"
               className="icon-btn"
+              onClick={() => setShowShortcuts(true)}
+              title="Danh sách phím tắt (?)"
+            >
+              <Icon name="keyboard" size={17} />
+            </button>
+
+            <button
+              type="button"
+              className="icon-btn"
               onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
               title={theme === 'light' ? 'Chuyển sang Velvet Rose (Tối)' : 'Chuyển sang Rose Pearl (Sáng)'}
             >
@@ -1016,88 +1565,175 @@ export default function App() {
         {bannerMsg && <div className="floating-toast">{bannerMsg}</div>}
 
         <div className="content-scroll">
-          <div className="page-header">
-            <div>
-              {activeSeriesName && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-xs"
-                  style={{ marginBottom: 6, marginLeft: -8 }}
-                  onClick={() => setActiveSeriesName('')}
-                >
-                  ← Quay lại {activeCollection ? activeCollection.name : 'Thư viện'}
-                </button>
-              )}
-              <h2>{pageTitle}</h2>
-              {activeCollection?.description && !activeSeriesName ? (
-                <p className="page-subtitle">{activeCollection.description}</p>
-              ) : (
+          {activeCollection && !activeSeriesName ? (
+            <CollectionHeroBanner
+              collection={activeCollection}
+              videos={videos}
+              displayedCount={displayedVideos.length}
+              canDragReorder={canDragReorder}
+              collectionTagsCount={collectionTags.length}
+              showColTagTools={showColTagTools}
+              pickingFiles={pickingFiles}
+              hasActiveFilters={
+                selectedCategoryId !== 'all' ||
+                selectedTagId !== '' ||
+                selectedColTagIds.length > 0 ||
+                debouncedQuery !== '' ||
+                activeFilterCount > 0
+              }
+              onEditCollection={() => setEditingCollection(activeCollection)}
+              onCoverUpdated={(msg) => {
+                loadTaxonomy()
+                if (msg) notify(msg)
+              }}
+              onPlayAll={() => playQueue(displayedVideos)}
+              onImportFiles={handlePickNativeFiles}
+              onScanFolder={() => setShowFolderScanner(true)}
+              onToggleTagTools={() => setShowColTagTools((v) => !v)}
+              onClearFilters={() => {
+                clearSelection()
+                setSelectedCategoryId('all')
+                setSelectedTagId('')
+                setSelectedColTagIds([])
+                setActiveSeriesName('')
+                setSearchQuery('')
+                setResolution('all')
+                setStatusFilter('all')
+                setWatchStatus('all')
+                setDurationFilter('all')
+                setGroupBy('none')
+              }}
+            />
+          ) : (
+            <div className="page-header">
+              <div>
+                {activeSeriesName && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    style={{ marginBottom: 6, marginLeft: -8 }}
+                    onClick={() => setActiveSeriesName('')}
+                  >
+                    ← Quay lại {activeCollection ? activeCollection.name : 'Thư viện'}
+                  </button>
+                )}
+                <div className="page-title-row">
+                  <h2>{pageTitle}</h2>
+                </div>
                 <p className="page-subtitle">
                   {displayedVideos.length} video
                   {canDragReorder ? ' • Kéo thả để đổi thứ tự phát' : ''}
                 </p>
+              </div>
+
+              <div className="page-header-actions">
+                {displayedVideos.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => playQueue(displayedVideos)}
+                  >
+                    <Icon name="play" size={13} /> Phát tất cả
+                  </button>
+                )}
+
+                {(selectedCategoryId !== 'all' ||
+                  selectedTagId ||
+                  selectedColTagIds.length > 0 ||
+                  debouncedQuery ||
+                  activeFilterCount > 0) && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      clearSelection()
+                      setSelectedCategoryId('all')
+                      setSelectedTagId('')
+                      setSelectedColTagIds([])
+                      setActiveSeriesName('')
+                      setSearchQuery('')
+                      setResolution('all')
+                      setStatusFilter('all')
+                      setWatchStatus('all')
+                      setDurationFilter('all')
+                      setGroupBy('none')
+                    }}
+                  >
+                    Xóa bộ lọc
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Active Filter Pills Summary */}
+          {(activeTag ||
+            statusFilter !== 'all' ||
+            watchStatus !== 'all' ||
+            durationFilter !== 'all' ||
+            resolution !== 'all') && (
+            <div className="active-filters-strip">
+              <span className="muted-label">Đang lọc:</span>
+              {activeTag && (
+                <span className="tag-chip">
+                  #{activeTag.name}
+                  <button type="button" onClick={() => setSelectedTagId('')}>
+                    ×
+                  </button>
+                </span>
+              )}
+              {statusFilter !== 'all' && (
+                <span className="tag-chip">
+                  {STATUS_LABELS[statusFilter] || statusFilter}
+                  <button type="button" onClick={() => setStatusFilter('all')}>
+                    ×
+                  </button>
+                </span>
+              )}
+              {watchStatus !== 'all' && (
+                <span className="tag-chip">
+                  {WATCH_LABELS[watchStatus] || watchStatus}
+                  <button type="button" onClick={() => setWatchStatus('all')}>
+                    ×
+                  </button>
+                </span>
+              )}
+              {durationFilter !== 'all' && (
+                <span className="tag-chip">
+                  {DURATION_LABELS[durationFilter] || durationFilter}
+                  <button type="button" onClick={() => setDurationFilter('all')}>
+                    ×
+                  </button>
+                </span>
+              )}
+              {resolution !== 'all' && (
+                <span className="tag-chip">
+                  {resolution.toUpperCase()}
+                  <button type="button" onClick={() => setResolution('all')}>
+                    ×
+                  </button>
+                </span>
               )}
             </div>
+          )}
 
-            <div className="page-header-actions">
-              {displayedVideos.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => playQueue(displayedVideos)}
-                >
-                  <Icon name="play" size={13} /> Phát tất cả
-                </button>
-              )}
-
-              {activeCollection && (
-                <button
-                  type="button"
-                  className={`btn btn-sm ${showColTagTools || collectionTags.length > 0 ? 'btn-rose' : 'btn-secondary'}`}
-                  onClick={() => setShowColTagTools((v) => !v)}
-                  title="Tag phụ riêng trong bộ sưu tập (ví dụ: Thành viên, Era...)"
-                >
-                  <Icon name="tag" size={14} /> Tag phụ ({collectionTags.length})
-                </button>
-              )}
-
-              {(selectedCategoryId !== 'all' ||
-                selectedTagId ||
-                selectedColTagIds.length > 0 ||
-                debouncedQuery ||
-                resolution !== 'all') && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => {
-                    setSelectedCategoryId('all')
-                    setSelectedTagId('')
-                    setSelectedColTagIds([])
-                    setActiveSeriesName('')
-                    setSearchQuery('')
-                    setResolution('all')
-                  }}
-                >
-                  Xóa bộ lọc
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Primary Category Tab Bar (Auto-scoped inside Collections & Full in Global List) */}
+          {/* Scalable 1-Row Category Tab Bar (Top populated + Searchable Picker for 100+ categories) */}
           {!activeSeriesName && categories.length > 0 && (
             <nav className="category-tab-bar" aria-label="Lọc theo loại hình video">
-              <div className="category-tabs-scroll">
+              <div className="category-tabs-rail">
                 <button
                   type="button"
                   className={`cat-tab-pill ${selectedCategoryId === 'all' ? 'is-active' : ''}`}
-                  onClick={() => setSelectedCategoryId('all')}
+                  onClick={() => {
+                    clearSelection()
+                    setSelectedCategoryId('all')
+                  }}
                 >
                   <span>Tất cả</span>
                   <em>{scopeTotal}</em>
                 </button>
 
-                {visibleCategoryTabs.map((cat) => {
+                {quickCategoryTabs.map((cat) => {
                   const count = categoryCounts[cat.id] || 0
                   const active = selectedCategoryId === cat.id
                   return (
@@ -1107,7 +1743,10 @@ export default function App() {
                       className={`cat-tab-pill ${active ? 'is-active' : ''} ${
                         count === 0 && !active ? 'is-empty' : ''
                       }`}
-                      onClick={() => setSelectedCategoryId((cur) => (cur === cat.id ? 'all' : cat.id))}
+                      onClick={() => {
+                        clearSelection()
+                        setSelectedCategoryId((cur) => (cur === cat.id ? 'all' : cat.id))
+                      }}
                     >
                       <span className="col-dot" style={{ background: cat.color }} />
                       <span>{cat.name}</span>
@@ -1115,41 +1754,43 @@ export default function App() {
                     </button>
                   )
                 })}
+              </div>
 
-                {!activeCollection && (
-                  showAddCategory ? (
-                    <form className="col-tag-inline-create" onSubmit={handleCreateCustomCategory}>
-                      <input
-                        type="text"
-                        placeholder="Tên loại hình mới..."
-                        value={newCategoryName}
-                        onChange={(e) => setNewCategoryName(e.target.value)}
-                        autoFocus
-                      />
-                      <button type="submit" className="btn btn-primary btn-xs" disabled={!newCategoryName.trim()}>
-                        Thêm
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn-xs"
-                        onClick={() => {
-                          setShowAddCategory(false)
-                          setNewCategoryName('')
-                        }}
-                      >
-                        <Icon name="close" size={13} />
-                      </button>
-                    </form>
+              <div className="popover-anchor category-picker-anchor">
+                <button
+                  type="button"
+                  className={`cat-tab-more-btn ${showCategoryPicker ? 'is-open' : ''}`}
+                  onClick={() => setShowCategoryPicker((v) => !v)}
+                  title="Xem, tìm kiếm toàn bộ loại hình hoặc tạo loại hình mới"
+                >
+                  {hiddenCategoryCount > 0 ? (
+                    <>
+                      <span>+{hiddenCategoryCount} loại khác</span>
+                      <span className="cat-caret">▾</span>
+                    </>
                   ) : (
-                    <button
-                      type="button"
-                      className="cat-tab-add-btn"
-                      onClick={() => setShowAddCategory(true)}
-                      title="Thêm loại hình video tùy chỉnh"
-                    >
-                      <Icon name="plus" size={13} /> Loại hình
-                    </button>
-                  )
+                    <>
+                      <Icon name="plus" size={13} />
+                      <span>Loại hình</span>
+                    </>
+                  )}
+                </button>
+
+                {showCategoryPicker && (
+                  <CategoryPickerPopover
+                    categories={categories}
+                    categoryCounts={categoryCounts}
+                    scopeTotal={scopeTotal}
+                    selectedCategoryId={selectedCategoryId}
+                    canCreate={true}
+                    onSelect={(catId) => {
+                      clearSelection()
+                      setSelectedCategoryId(catId)
+                    }}
+                    onCreateCategory={handleCreateCustomCategory}
+                    onDeleteCategory={handleDeleteCustomCategory}
+                    onClose={() => setShowCategoryPicker(false)}
+                  />
                 )}
               </div>
             </nav>
@@ -1227,102 +1868,6 @@ export default function App() {
             </section>
           )}
 
-          {/* Batch Selection Bar */}
-          {selectionMode && (
-            <div className="batch-bar">
-              <div className="batch-bar-left">
-                <strong>Đã chọn {selectedVideoIds.length} video</strong>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-xs"
-                  onClick={() =>
-                    setSelectedVideoIds(
-                      selectedVideoIds.length === displayedVideos.length
-                        ? []
-                        : displayedVideos.map((v) => v.id),
-                    )
-                  }
-                >
-                  {selectedVideoIds.length === displayedVideos.length ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
-                </button>
-              </div>
-
-              <div className="batch-bar-right">
-                <select
-                  className="toolbar-select"
-                  value={batchCategoryId}
-                  onChange={(e) => setBatchCategoryId(e.target.value)}
-                >
-                  <option value="">Đổi loại hình...</option>
-                  {categories.map((cat) => (
-                    <option key={cat.id} value={cat.id}>
-                      {cat.name}
-                    </option>
-                  ))}
-                </select>
-
-                <input
-                  type="text"
-                  className="toolbar-select"
-                  style={{ width: 155 }}
-                  placeholder="Gán tên Series..."
-                  value={batchSeriesName}
-                  onChange={(e) => setBatchSeriesName(e.target.value)}
-                />
-
-                <button
-                  type="button"
-                  className="btn btn-rose btn-sm"
-                  disabled={
-                    selectedVideoIds.length === 0 || (!batchCategoryId && !batchSeriesName.trim())
-                  }
-                  onClick={handleBatchUpdateMeta}
-                >
-                  Áp dụng
-                </button>
-
-                <select
-                  className="toolbar-select"
-                  value={batchTargetColId}
-                  onChange={(e) => setBatchTargetColId(e.target.value)}
-                >
-                  <option value="">Thêm vào bộ sưu tập...</option>
-                  {collections.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={!batchTargetColId || selectedVideoIds.length === 0}
-                  onClick={handleBatchAddToCollection}
-                >
-                  <Icon name="folderPlus" size={14} /> Thêm
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  disabled={selectedVideoIds.length === 0}
-                  onClick={handleBatchDelete}
-                >
-                  <Icon name="trash" size={14} /> Xóa
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => {
-                    setSelectionMode(false)
-                    setSelectedVideoIds([])
-                  }}
-                >
-                  Đóng
-                </button>
-              </div>
-            </div>
-          )}
-
           {serverError && (
             <div className="alert-error" style={{ marginBottom: 20 }}>
               {serverError}. Hãy chạy máy chủ bằng lệnh <code>npm run dev</code> hoặc <code>npm run server</code>.
@@ -1371,7 +1916,7 @@ export default function App() {
           ) : displayedVideos.length === 0 ? (
             <section className="empty-vault">
               <div className="empty-vault-icon">
-                <Icon name="film" size={34} />
+                <ChronothecaLogo size={54} />
               </div>
               <h3>
                 {debouncedQuery ||
@@ -1387,8 +1932,13 @@ export default function App() {
                 Kéo thả tệp video vào cửa sổ này, quét trực tiếp thư mục trên máy tính hoặc tạo nhanh một thước phim mẫu để trải nghiệm.
               </p>
               <div className="empty-vault-actions">
-                <button type="button" className="btn btn-primary" onClick={() => setShowUpload(true)}>
-                  <Icon name="upload" size={16} /> Tải video lên
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handlePickNativeFiles}
+                  disabled={pickingFiles}
+                >
+                  <Icon name="folderOpen" size={16} /> Chọn video từ máy
                 </button>
                 <button
                   type="button"
@@ -1427,38 +1977,47 @@ export default function App() {
             </div>
           ) : !activeCollection && !activeSeriesName && groupBy === 'collection' ? (
             <div className="grouped-sections">
-              {collectionGroups.map((group) => (
-                <section key={group.key} className="grouped-section">
-                  <header className="grouped-section-head">
-                    <div className="grouped-section-title">
-                      <span className="col-dot" style={{ background: group.color }} />
-                      <h3>{group.label}</h3>
-                      <span className="timeline-meta">
-                        {group.videos.length} video • {formatTotalDuration(group.totalDuration)}
-                      </span>
-                    </div>
-                    <div className="btn-row">
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-xs"
-                        onClick={() => playQueue(group.videos)}
-                      >
-                        <Icon name="play" size={12} /> Phát cụm này
-                      </button>
-                      {group.collectionId && (
+              {collectionGroups.map((group) => {
+                const colObj = group.collectionId
+                  ? collections.find((c) => c.id === group.collectionId) || null
+                  : null
+                return (
+                  <section key={group.key} className="grouped-section">
+                    <header className="grouped-section-head">
+                      <div className="grouped-section-title">
+                        {colObj ? (
+                          <CollectionMiniCollage collection={colObj} />
+                        ) : (
+                          <span className="col-dot" style={{ background: group.color }} />
+                        )}
+                        <h3>{group.label}</h3>
+                        <span className="timeline-meta">
+                          {group.videos.length} video • {formatTotalDuration(group.totalDuration)}
+                        </span>
+                      </div>
+                      <div className="btn-row">
                         <button
                           type="button"
-                          className="btn btn-rose btn-xs"
-                          onClick={() => openCollection(group.collectionId)}
+                          className="btn btn-ghost btn-xs"
+                          onClick={() => playQueue(group.videos)}
                         >
-                          Mở bộ sưu tập →
+                          <Icon name="play" size={12} /> Phát cụm này
                         </button>
-                      )}
-                    </div>
-                  </header>
-                  {renderItemsGrid(group.videos)}
-                </section>
-              ))}
+                        {group.collectionId && (
+                          <button
+                            type="button"
+                            className="btn btn-rose btn-xs"
+                            onClick={() => openCollection(group.collectionId)}
+                          >
+                            Mở bộ sưu tập →
+                          </button>
+                        )}
+                      </div>
+                    </header>
+                    {renderItemsGrid(group.videos)}
+                  </section>
+                )
+              })}
             </div>
           ) : !activeCollection && !activeSeriesName && groupBy === 'category' ? (
             <div className="grouped-sections">
@@ -1501,6 +2060,75 @@ export default function App() {
         />
       )}
 
+      <BatchActionBar
+        selectedIds={effectiveSelectedIds}
+        totalVisibleCount={displayedVideos.length}
+        collections={collections}
+        categories={categories}
+        activeCollection={activeCollection}
+        onSelectAll={() =>
+          setSelectedVideoIds(
+            effectiveSelectedIds.length >= displayedVideos.length
+              ? []
+              : displayedVideos.map((v) => v.id),
+          )
+        }
+        onClear={clearSelection}
+        onCategoriesUpdated={(nextCats) => setCategories(nextCats)}
+        onDone={(msg, { clearSelection: shouldClear } = {}) => {
+          if (shouldClear) clearSelection()
+          refreshAll()
+          if (msg) notify(msg)
+        }}
+        onRequestMove={handleBatchMove}
+        onRequestRename={handleBatchRename}
+        onRequestDelete={handleBatchDelete}
+      />
+
+      {moveVideosList && (
+        <MoveToCollectionModal
+          videos={moveVideosList}
+          collections={collections}
+          activeCollection={activeCollection}
+          onClose={() => setMoveVideosList(null)}
+          onMoved={(msg) => {
+            setMoveVideosList(null)
+            clearSelection()
+            refreshAll()
+            if (msg) notify(msg)
+          }}
+        />
+      )}
+
+      {batchRenameVideos && (
+        <BatchRenameModal
+          videos={batchRenameVideos}
+          onClose={() => setBatchRenameVideos(null)}
+          onRenamed={(msg) => {
+            setBatchRenameVideos(null)
+            clearSelection()
+            refreshAll()
+            if (msg) notify(msg)
+          }}
+        />
+      )}
+
+      {batchDeleteVideos && (
+        <DeleteVideoModal
+          videos={batchDeleteVideos}
+          onClose={() => setBatchDeleteVideos(null)}
+          onDeleted={(removedIds, msg) => {
+            const removedSet = new Set(removedIds)
+            setBatchDeleteVideos(null)
+            setSelectedVideoIds([])
+            setSelectionMode(false)
+            setVideos((prev) => prev.filter((item) => !removedSet.has(item.id)))
+            refreshAll()
+            notify(msg || `Đã xóa ${removedIds.length} video`)
+          }}
+        />
+      )}
+
       {quickEditVideo && (
         <QuickEditModal
           video={quickEditVideo}
@@ -1514,25 +2142,101 @@ export default function App() {
             loadVideos({ silent: true })
             if (msg) notify(msg)
           }}
+          onDeleted={(deletedId, msg) => {
+            setQuickEditVideo(null)
+            setVideos((prev) => prev.filter((item) => item.id !== deletedId))
+            refreshAll()
+            notify(msg || 'Đã xóa video khỏi thư viện')
+          }}
         />
       )}
 
       {showFolderScanner && (
         <FolderScannerModal
+          collections={collections}
+          defaultCollectionId={selectedCollectionId}
           onClose={() => setShowFolderScanner(false)}
           onScanned={() => refreshAll()}
         />
       )}
 
-      {showCollectionModal && (
+      {(showCollectionModal || editingCollection) && (
         <CollectionModal
-          onClose={() => setShowCollectionModal(false)}
-          onCreated={() => {
-            loadTaxonomy()
-            notify('Đã tạo bộ sưu tập mới')
+          key={editingCollection?.id || 'new-collection'}
+          collection={editingCollection}
+          onClose={() => {
+            setShowCollectionModal(false)
+            setEditingCollection(null)
+          }}
+          onSaved={(savedCol, isEdit, folderSync) => {
+            refreshAll({ silent: true })
+            if (folderSync?.renamed) {
+              notify(
+                `Đã đổi tên "${savedCol?.name || ''}" & thư mục gốc trên ổ đĩa (cập nhật ${folderSync.updatedVideosCount} video)`,
+              )
+            } else {
+              notify(
+                isEdit
+                  ? `Đã cập nhật bộ sưu tập "${savedCol?.name || ''}"`
+                  : `Đã tạo bộ sưu tập "${savedCol?.name || ''}"`,
+              )
+            }
           }}
         />
       )}
+
+      {showDuplicatesModal && (
+        <DuplicatesModal
+          onClose={() => setShowDuplicatesModal(false)}
+          onResolved={(msg) => {
+            refreshAll()
+            if (msg) notify(msg)
+          }}
+        />
+      )}
+
+      {showCommandPalette && (
+        <CommandPaletteModal
+          collections={collections}
+          categories={categories}
+          videos={videos}
+          theme={theme}
+          sidebarCollapsed={sidebarCollapsed}
+          onClose={() => setShowCommandPalette(false)}
+          onOpenVideo={(v) => {
+            setMiniSession(null)
+            setCustomPlayQueue(null)
+            setActiveVideoId(v.id)
+          }}
+          onQuickEditVideo={(v) => {
+            if (miniSession?.video?.id === v.id) setMiniSession(null)
+            setQuickEditVideo(v)
+          }}
+          onOpenCollection={(colId) => openCollection(colId)}
+          onSelectCategory={(catId) => {
+            clearSelection()
+            setActiveSeriesName('')
+            setSelectedCategoryId(catId)
+          }}
+          onOpenSeries={(seriesName) => {
+            clearSelection()
+            setActiveSeriesName(seriesName)
+          }}
+          onAction={(actionId) => {
+            if (actionId === 'import_files') handlePickNativeFiles()
+            else if (actionId === 'scan_folder') setShowFolderScanner(true)
+            else if (actionId === 'rescan_all') handleRescanAllFolders()
+            else if (actionId === 'new_collection') setShowCollectionModal(true)
+            else if (actionId === 'open_duplicates') setShowDuplicatesModal(true)
+            else if (actionId === 'toggle_theme')
+              setTheme((t) => (t === 'light' ? 'dark' : 'light'))
+            else if (actionId === 'toggle_sidebar') setSidebarCollapsed((v) => !v)
+            else if (actionId === 'open_shortcuts') setShowShortcuts(true)
+          }}
+        />
+      )}
+
+      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
 
       {miniSession && !activeVideoId && (
         <MiniPlayer
@@ -1570,10 +2274,11 @@ export default function App() {
           }}
           onCategoriesUpdated={(nextCats) => setCategories(nextCats)}
           onCollectionTagsChanged={(nextTags) => setCollectionTags(nextTags)}
-          onVideoDeleted={() => {
+          onVideoDeleted={(deletedId, msg) => {
             setActiveVideoId(null)
+            setVideos((prev) => prev.filter((item) => item.id !== deletedId))
             refreshAll()
-            notify('Đã xóa video khỏi thư viện')
+            notify(msg || 'Đã xóa video khỏi thư viện')
           }}
         />
       )}

@@ -18,6 +18,24 @@ export const api = {
     return requestJson('/api/health')
   },
 
+  scanDuplicates({ includeDisk = true } = {}) {
+    return requestJson(`/api/duplicates?includeDisk=${includeDisk ? 'true' : 'false'}`)
+  },
+
+  resolveDuplicates(payload) {
+    return requestJson('/api/duplicates/resolve', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  revealLocalPath(filePath) {
+    return requestJson('/api/files/reveal-path', {
+      method: 'POST',
+      body: JSON.stringify({ filePath }),
+    })
+  },
+
   listVideos(params = {}) {
     const search = new URLSearchParams()
     for (const [key, value] of Object.entries(params)) {
@@ -55,6 +73,13 @@ export const api = {
     })
   },
 
+  batchRenameVideos(payload) {
+    return requestJson('/api/videos/batch-rename', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
   listCategories() {
     return requestJson('/api/categories')
   },
@@ -72,23 +97,76 @@ export const api = {
     })
   },
 
+  pickNativeVideoFiles(payload = {}) {
+    return requestJson('/api/picker/files', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  pickNativeFolder(payload = {}) {
+    return requestJson('/api/picker/folder', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  importVideoPaths(paths, { collectionId = '' } = {}) {
+    return requestJson('/api/videos/import-paths', {
+      method: 'POST',
+      body: JSON.stringify({ paths, collectionId }),
+    })
+  },
+
+  resolveLocalVideo(payload) {
+    return requestJson('/api/videos/resolve-local', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  relinkVideoFile(id, payload = {}) {
+    return requestJson(`/api/videos/${encodeURIComponent(id)}/relink`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
   revealVideoFile(id) {
     return requestJson(`/api/videos/${encodeURIComponent(id)}/reveal`, {
       method: 'POST',
     })
   },
 
-  deleteVideo(id) {
-    return requestJson(`/api/videos/${encodeURIComponent(id)}`, {
+  deleteVideo(id, { deleteFile = false } = {}) {
+    const q = deleteFile ? '?deleteFile=true' : ''
+    return requestJson(`/api/videos/${encodeURIComponent(id)}${q}`, {
       method: 'DELETE',
     })
   },
 
-  setVideoCover(id, imageDataUrl, { collectionId = '' } = {}) {
+  batchDeleteVideos(videoIds, { deleteFile = false } = {}) {
+    return requestJson('/api/videos/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ videoIds, deleteFile }),
+    })
+  },
+
+  searchOnline(q, { type = 'video' } = {}) {
+    return requestJson(
+      `/api/online/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(type)}`,
+    )
+  },
+
+  setVideoCover(id, payloadOrDataUrl, { collectionId = '' } = {}) {
     const q = collectionId ? `?collection=${encodeURIComponent(collectionId)}` : ''
+    const payload =
+      typeof payloadOrDataUrl === 'string'
+        ? { imageDataUrl: payloadOrDataUrl }
+        : payloadOrDataUrl || {}
     return requestJson(`/api/videos/${encodeURIComponent(id)}/cover${q}`, {
       method: 'POST',
-      body: JSON.stringify({ imageDataUrl }),
+      body: JSON.stringify(payload),
     })
   },
 
@@ -191,6 +269,30 @@ export const api = {
     })
   },
 
+  updateCollection(id, payload) {
+    return requestJson(`/api/collections/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  setCollectionCover(id, payload) {
+    return requestJson(`/api/collections/${encodeURIComponent(id)}/cover`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  moveVideosToCollection(targetCollectionId, payload) {
+    return requestJson(
+      `/api/collections/${encodeURIComponent(targetCollectionId)}/move-videos`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    )
+  },
+
   deleteCollection(id) {
     return requestJson(`/api/collections/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -206,6 +308,13 @@ export const api = {
 
   batchAddVideosToCollection(collectionId, videoIds) {
     return requestJson(`/api/collections/${encodeURIComponent(collectionId)}/videos/batch`, {
+      method: 'POST',
+      body: JSON.stringify({ videoIds }),
+    })
+  },
+
+  batchRemoveVideosFromCollection(collectionId, videoIds) {
+    return requestJson(`/api/collections/${encodeURIComponent(collectionId)}/videos/batch-remove`, {
       method: 'POST',
       body: JSON.stringify({ videoIds }),
     })
@@ -274,10 +383,23 @@ export const api = {
     return requestJson('/api/folders')
   },
 
-  scanFolder(folderPath, { autoCreateCollection = true } = {}) {
+  listMtpDevices() {
+    return requestJson('/api/mtp/devices')
+  },
+
+  scanFolder(
+    folderPath,
+    { autoCreateCollection = true, targetCollectionId = '', isRescan = false, localDestDir = '' } = {},
+  ) {
     return requestJson('/api/folders/scan', {
       method: 'POST',
-      body: JSON.stringify({ folderPath, autoCreateCollection }),
+      body: JSON.stringify({
+        folderPath,
+        autoCreateCollection,
+        targetCollectionId,
+        isRescan,
+        localDestDir,
+      }),
     })
   },
 
