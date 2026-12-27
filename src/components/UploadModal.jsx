@@ -4,17 +4,26 @@ import { formatFileSize } from '../utils/format'
 import { computeBrowserHeadHash, extractVideoAssets } from '../utils/videoAnalyzer'
 import { Icon } from './Icons'
 
-export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
+export function UploadModal({
+  activeCollection = null,
+  collections = [],
+  isRemoteClient = false,
+  onClose,
+  onCompleted,
+}) {
   const inputRef = useRef(null)
+  const [targetCollectionId, setTargetCollectionId] = useState(activeCollection?.id || '')
   const [dragging, setDragging] = useState(false)
   const [jobs, setJobs] = useState([])
   const [busy, setBusy] = useState(false)
+
+  const selectedCol = collections.find((c) => c.id === targetCollectionId) || activeCollection || null
 
   const handleNativePick = async () => {
     setBusy(true)
     try {
       const res = await api.pickNativeVideoFiles({
-        collectionId: activeCollection?.id || '',
+        collectionId: targetCollectionId || '',
       })
       if (res.cancelled) return
 
@@ -27,7 +36,7 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
         message: `Đã liên kết trực tiếp tại: ${v.storagePath} (không sao chép)`,
       }))
       setJobs((prev) => [...prev, ...summaryJobs])
-      if ((res.added || 0) + (res.upgraded || 0) > 0 || activeCollection) {
+      if ((res.added || 0) + (res.upgraded || 0) > 0 || targetCollectionId) {
         onCompleted?.()
       }
     } catch (err) {
@@ -47,9 +56,9 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
     }
   }
 
-  const enqueueDroppedFiles = async (fileList) => {
+  const enqueueFiles = async (fileList) => {
     const files = Array.from(fileList || []).filter(
-      (f) => f.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv|ogv)$/i.test(f.name),
+      (f) => f.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv|ogv|3gp)$/i.test(f.name),
     )
     if (files.length === 0) return
 
@@ -60,7 +69,7 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
       size: file.size,
       status: 'queued',
       progress: 0,
-      message: 'Đang định vị tệp gốc trên máy tính...',
+      message: isRemoteClient ? 'Đang chờ gửi qua Wi-Fi...' : 'Đang định vị tệp gốc trên máy tính...',
     }))
 
     setJobs((prev) => [...prev, ...newJobs])
@@ -72,12 +81,38 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
         setJobs((prev) => prev.map((item) => (item.id === job.id ? { ...item, ...patch } : item)))
 
       try {
+        // On Mobile / Remote LAN client: stream video directly into laptop's target collection folder!
+        if (isRemoteClient) {
+          updateJob({ status: 'uploading', progress: 5, message: 'Đang tải lên laptop qua Wi-Fi...' })
+          const uploaded = await api.uploadVideoFile(job.file, {
+            collectionId: targetCollectionId || '',
+            onProgress: (pct) => updateJob({ progress: Math.min(92, pct) }),
+          })
+          changedAny = true
+          if (!uploaded.duplicate && uploaded.video?.id) {
+            updateJob({ status: 'analyzing', progress: 95, message: 'Đang tạo ảnh bìa...' })
+            const assets = await extractVideoAssets(job.file).catch(() => null)
+            if (assets) await api.saveAssets(uploaded.video.id, assets).catch(() => {})
+          }
+          updateJob({
+            status: 'done',
+            progress: 100,
+            message: uploaded.duplicate
+              ? 'Video này đã có sẵn trong kho'
+              : uploaded.savedToFolder
+                ? `Đã lưu thẳng vào ${uploaded.savedToFolder}`
+                : 'Đã lưu vào kho Chronotheca',
+          })
+          continue
+        }
+
+        // On Desktop: zero-copy resolve back to real file on disk
         const headHash = await computeBrowserHeadHash(job.file)
         const resolved = await api.resolveLocalVideo({
           filename: job.file.name,
           fileSize: job.file.size,
           headHash,
-          collectionId: activeCollection?.id || '',
+          collectionId: targetCollectionId || '',
         })
 
         if (resolved.resolved && resolved.video) {
@@ -103,7 +138,6 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
           continue
         }
 
-        // Not found in Downloads/Videos/Desktop/Documents — do NOT silently duplicate gigabytes!
         updateJob({
           status: 'unmatched',
           progress: 0,
@@ -126,9 +160,11 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <header className="modal-header">
           <div>
-            <h2>Nhập video từ máy tính</h2>
+            <h2>{isRemoteClient ? 'Gửi video từ điện thoại vào kho' : 'Nhập video từ máy tính'}</h2>
             <p>
-              Liên kết trực tiếp tới tệp gốc (Downloads, Videos, ổ D:...) — <strong>không sao chép</strong> vào thư mục data và sửa tên/chi tiết thẳng vào tệp gốc
+              {isRemoteClient
+                ? 'Chọn Bộ sưu tập đích — clip sẽ được gửi qua Wi-Fi lưu thẳng vào thư mục gốc của bộ đó trên laptop'
+                : 'Liên kết trực tiếp tới tệp gốc (Downloads, Videos, ổ G:...) — không sao chép thừa vào ổ C'}
             </p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} disabled={busy}>
@@ -136,26 +172,44 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
           </button>
         </header>
 
-        {activeCollection && (
-          <div className="alert-success" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span className="col-dot" style={{ background: activeCollection.color }} />
-            <span>
-              Video nhập lúc này sẽ tự động được thêm vào bộ sưu tập{' '}
-              <strong>{activeCollection.name}</strong>.
-            </span>
+        {collections.length > 0 && (
+          <label className="field-label">
+            <span>Bộ sưu tập đích</span>
+            <select
+              className="text-input"
+              value={targetCollectionId}
+              onChange={(e) => setTargetCollectionId(e.target.value)}
+              disabled={busy}
+            >
+              <option value="">Không gắn bộ sưu tập (Thư viện chung)</option>
+              {collections.map((col) => (
+                <option key={col.id} value={col.id}>
+                  {col.name}
+                  {col.linkedFolderPath && !col.isVolumeOffline ? ` — 📁 ${col.linkedFolderPath}` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {isRemoteClient && selectedCol?.linkedFolderPath && !selectedCol?.isVolumeOffline && (
+          <div className="alert-success" style={{ fontSize: 12 }}>
+            Tệp gửi từ điện thoại sẽ lưu thẳng vào <code>{selectedCol.linkedFolderPath}</code> (không tốn ổ C).
           </div>
         )}
 
-        <button
-          type="button"
-          className="btn btn-primary full-width"
-          style={{ height: 46, fontSize: 14 }}
-          onClick={handleNativePick}
-          disabled={busy}
-        >
-          <Icon name="folderOpen" size={18} />
-          {busy ? 'Đang mở hộp thoại chọn tệp...' : 'Chọn tệp video trực tiếp từ máy tính (Khuyên dùng)'}
-        </button>
+        {!isRemoteClient && (
+          <button
+            type="button"
+            className="btn btn-primary full-width"
+            style={{ height: 46, fontSize: 14 }}
+            onClick={handleNativePick}
+            disabled={busy}
+          >
+            <Icon name="folderOpen" size={18} />
+            {busy ? 'Đang mở hộp thoại chọn tệp...' : 'Chọn tệp video trực tiếp từ máy tính (Khuyên dùng)'}
+          </button>
+        )}
 
         <div
           className={`dropzone ${dragging ? 'is-dragging' : ''}`}
@@ -167,7 +221,7 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
           onDrop={(e) => {
             e.preventDefault()
             setDragging(false)
-            enqueueDroppedFiles(e.dataTransfer.files)
+            enqueueFiles(e.dataTransfer.files)
           }}
           onClick={() => inputRef.current?.click()}
         >
@@ -178,15 +232,23 @@ export function UploadModal({ activeCollection = null, onClose, onCompleted }) {
             multiple
             hidden
             onChange={(e) => {
-              enqueueDroppedFiles(e.target.files)
+              enqueueFiles(e.target.files)
               e.target.value = ''
             }}
           />
           <div className="dropzone-icon">
             <Icon name="upload" size={24} />
           </div>
-          <strong>Hoặc kéo thả video từ Downloads / Videos / Desktop vào đây</strong>
-          <span>Hệ thống tự định vị đường dẫn gốc và liên kết trực tiếp — không nhân đôi dung lượng</span>
+          <strong>
+            {isRemoteClient
+              ? 'Chạm vào đây để chọn video từ Thư viện Ảnh / Tệp trên điện thoại'
+              : 'Hoặc kéo thả video từ Downloads / Videos / Desktop vào đây'}
+          </strong>
+          <span>
+            {isRemoteClient
+              ? 'Truyền trực tiếp qua mạng Wi-Fi nội bộ — giữ nguyên chất lượng gốc'
+              : 'Hệ thống tự định vị đường dẫn gốc và liên kết trực tiếp — không nhân đôi dung lượng'}
+          </span>
         </div>
 
         {jobs.length > 0 && (

@@ -9,6 +9,7 @@ const STATUS_OPTIONS = [
   { id: 'no_collection', label: 'Chưa vào bộ sưu tập' },
   { id: 'unsynced', label: 'Chưa lưu tệp gốc' },
   { id: 'no_series', label: 'Chưa có Series' },
+  { id: 'from_iphone', label: 'Từ iPhone Photos' },
 ]
 
 const WATCH_OPTIONS = [
@@ -32,12 +33,15 @@ export function FilterPopover({
   resolution,
   groupBy,
   stackSeries,
+  includeOffline = false,
+  offlineVideoCount = 0,
   onChangeStatus,
   onChangeWatchStatus,
   onChangeDuration,
   onChangeResolution,
   onChangeGroupBy,
   onToggleStackSeries,
+  onToggleIncludeOffline,
   onReset,
   onClose,
 }) {
@@ -163,6 +167,15 @@ export function FilterPopover({
         <input type="checkbox" checked={stackSeries} onChange={onToggleStackSeries} />
         <span>Gom các tập cùng Series thành thẻ xếp chồng</span>
       </label>
+
+      {(offlineVideoCount > 0 || includeOffline) && onToggleIncludeOffline && (
+        <label className="checkbox-row">
+          <input type="checkbox" checked={includeOffline} onChange={onToggleIncludeOffline} />
+          <span>
+            Hiện <strong>{offlineVideoCount}</strong> video trên USB đã rút (xem mục lục ngoại tuyến)
+          </span>
+        </label>
+      )}
     </div>
   )
 }

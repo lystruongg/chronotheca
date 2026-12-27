@@ -13,15 +13,19 @@ export function DeleteVideoModal({
   const targetList = Array.isArray(videos) && videos.length > 0 ? videos : video ? [video] : []
   const count = targetList.length
   const linkedCount = targetList.filter((v) => v.sourceType === 'linked').length
+  const phoneCount = targetList.filter((v) => Boolean(v.phoneAssetName)).length
   const hasLinked = linkedCount > 0
+  const hasPhoneOrigin = phoneCount > 0
   const totalSize = targetList.reduce((sum, v) => sum + (Number(v.fileSize) || 0), 0)
 
   const [mode, setMode] = useState('unlink') // 'unlink' | 'delete_file'
+  const [deleteOnPhone, setDeleteOnPhone] = useState(false)
   const [ackChecked, setAckChecked] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
 
   const wantsDeleteOriginal = hasLinked && mode === 'delete_file'
+  const wantsDeletePhone = hasPhoneOrigin && deleteOnPhone
   const canConfirm = !deleting && count > 0 && (!wantsDeleteOriginal || ackChecked)
 
   const handleConfirm = async () => {
@@ -35,22 +39,44 @@ export function DeleteVideoModal({
 
       if (count === 1) {
         const single = targetList[0]
-        const res = await api.deleteVideo(single.id, { deleteFile: wantsDeleteOriginal })
+        const res = await api.deleteVideo(single.id, {
+          deleteFile: wantsDeleteOriginal,
+          deletePhone: wantsDeletePhone,
+        })
+        const phoneSuffix = res.queuedForPhoneDelete
+          ? ' • đã xếp hàng đợi xóa trên iPhone Photos'
+          : hasPhoneOrigin
+            ? ' • vẫn giữ nguyên trong iPhone Photos'
+            : ''
         const msg = res.deletedOriginalFile
-          ? res.deleteMethod === 'recycle-bin'
-            ? 'Đã xóa video và chuyển tệp gốc vào Thùng rác Windows'
-            : 'Đã xóa video và xóa tệp gốc trên máy'
-          : 'Đã gỡ video khỏi Chronotheca (tệp gốc vẫn được giữ nguyên)'
+          ? (res.deleteMethod === 'recycle-bin'
+              ? 'Đã xóa video và chuyển tệp gốc vào Thùng rác Windows'
+              : 'Đã xóa video và xóa tệp gốc trên máy') + phoneSuffix
+          : (hasLinked
+              ? 'Đã gỡ video khỏi Chronotheca (tệp gốc vẫn được giữ nguyên)'
+              : 'Đã xóa video khỏi Chronotheca') + phoneSuffix
         onDeleted?.([single.id], msg)
       } else {
         const ids = targetList.map((v) => v.id)
-        const res = await api.batchDeleteVideos(ids, { deleteFile: wantsDeleteOriginal })
+        const res = await api.batchDeleteVideos(ids, {
+          deleteFile: wantsDeleteOriginal,
+          deletePhone: wantsDeletePhone,
+        })
         const removedIds = ids.filter((id) => !(res.failedIds || []).includes(id))
+        const phoneSuffix =
+          res.queuedPhoneCount > 0
+            ? ` • đã xếp ${res.queuedPhoneCount} clip vào hàng đợi xóa iPhone`
+            : hasPhoneOrigin
+              ? ' • vẫn giữ nguyên trên iPhone Photos'
+              : ''
         const msg = wantsDeleteOriginal
-          ? res.deleteMethod === 'recycle-bin'
-            ? `Đã xóa ${res.deletedCount} video và chuyển ${res.deletedFilesCount} tệp gốc vào Thùng rác`
-            : `Đã xóa ${res.deletedCount} video và ${res.deletedFilesCount} tệp gốc trên máy`
-          : `Đã gỡ ${res.deletedCount} video khỏi Chronotheca (tệp gốc vẫn được giữ nguyên)`
+          ? (res.deleteMethod === 'recycle-bin'
+              ? `Đã xóa ${res.deletedCount} video và chuyển ${res.deletedFilesCount} tệp gốc vào Thùng rác`
+              : `Đã xóa ${res.deletedCount} video và ${res.deletedFilesCount} tệp gốc trên máy`) +
+            phoneSuffix
+          : (hasLinked
+              ? `Đã gỡ ${res.deletedCount} video khỏi Chronotheca (tệp gốc vẫn được giữ nguyên)`
+              : `Đã xóa ${res.deletedCount} video khỏi Chronotheca`) + phoneSuffix
         onDeleted?.(removedIds, msg)
       }
     } catch (err) {
@@ -147,8 +173,29 @@ export function DeleteVideoModal({
           </div>
         ) : (
           <p className="muted-note">
-            Xác nhận sẽ xóa {count > 1 ? `${count} bản sao này` : 'bản sao này'} trong thư mục kho cùng các mốc thời gian.
+            Xác nhận sẽ gỡ {count > 1 ? `${count} bản sao này` : 'bản sao này'} khỏi thư viện Chronotheca cùng các mốc thời gian.
           </p>
+        )}
+
+        {hasPhoneOrigin && (
+          <div className="delete-phone-option-box">
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={deleteOnPhone}
+                onChange={(e) => setDeleteOnPhone(e.target.checked)}
+              />
+              <span>
+                <strong>
+                  Đồng thời xếp hàng đợi xóa {phoneCount > 1 ? `${phoneCount} clip gốc` : 'clip gốc'} khỏi app Ảnh (Photos) trên iPhone
+                </strong>
+                <br />
+                <em className="muted-note" style={{ fontStyle: 'normal', fontSize: 11.5 }}>
+                  Bỏ chọn để chỉ xóa khỏi Chronotheca và giữ nguyên video trên iPhone.
+                </em>
+              </span>
+            </label>
+          </div>
         )}
 
         {wantsDeleteOriginal && (
@@ -181,7 +228,7 @@ export function DeleteVideoModal({
           </button>
           <button
             type="button"
-            className={`btn ${wantsDeleteOriginal || !hasLinked ? 'btn-danger' : 'btn-primary'}`}
+            className={`btn ${wantsDeleteOriginal || wantsDeletePhone || !hasLinked ? 'btn-danger' : 'btn-primary'}`}
             disabled={!canConfirm}
             onClick={handleConfirm}
           >

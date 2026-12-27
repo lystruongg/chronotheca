@@ -217,6 +217,47 @@ export async function scanLibraryDuplicates({ includeDiskFolders = true } = {}) 
     markPaired(ranked)
   }
 
+  // Tier 1C: Same iPhone Photos Asset Name (catches re-sent / re-encoded / USB+Shortcut copies of the same iPhone clip)
+  const byPhoneAsset = new Map()
+  for (const v of videos) {
+    const assetKey = String(v.phoneAssetName || '').trim().toLowerCase()
+    if (!assetKey) continue
+    if (!byPhoneAsset.has(assetKey)) byPhoneAsset.set(assetKey, [])
+    byPhoneAsset.get(assetKey).push(v)
+  }
+
+  for (const [assetKey, list] of byPhoneAsset.entries()) {
+    if (list.length < 2) continue
+    const ungrouped = []
+    for (const item of list) {
+      if (ungrouped.length === 0 || ungrouped.some((prev) => !isAlreadyPaired(prev, item))) {
+        ungrouped.push(item)
+      }
+    }
+    if (ungrouped.length < 2) continue
+
+    const ranked = [...ungrouped].sort((a, b) => scoreVideoQuality(b) - scoreVideoQuality(a))
+    const keepItem = ranked[0]
+    const reclaimableBytes = ranked
+      .slice(1)
+      .reduce((sum, item) => sum + (Number(item.fileSize) || 0), 0)
+
+    groups.push({
+      id: `iphone-${keepItem.id.slice(0, 12)}`,
+      matchType: 'exact',
+      matchLabel: 'Cùng clip gốc từ iPhone Photos',
+      reason: `Cùng mã ảnh gốc iPhone "${keepItem.phoneAssetName || assetKey}" (có thể gửi lại từ Photos hoặc khác nén)`,
+      recommendedKeepKey: keepItem.id,
+      reclaimableBytes,
+      items: ranked.map((item) => ({
+        ...item,
+        itemKey: item.id,
+        isRecommended: item.id === keepItem.id,
+      })),
+    })
+    markPaired(ranked)
+  }
+
   // Tier 2: Similar Title + Matching Duration (e.g., 720p vs 1080p, or metadata-edited copy)
   const normCache = new Map(videos.map((v) => [v.id, normalizeTitleForCompare(v.title)]))
   const visitedSimilar = new Set()

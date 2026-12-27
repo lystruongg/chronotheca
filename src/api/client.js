@@ -18,6 +18,72 @@ export const api = {
     return requestJson('/api/health')
   },
 
+  getNetworkInfo() {
+    return requestJson('/api/network/info')
+  },
+
+  getPhoneDeleteQueue() {
+    return requestJson('/api/mobile/delete-queue')
+  },
+
+  ackPhoneDeleteQueue(payload = {}) {
+    return requestJson('/api/mobile/delete-queue/ack', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  removePhoneDeleteQueueItem(id) {
+    return requestJson(`/api/mobile/delete-queue/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  getPhoneAlbumQueue() {
+    return requestJson('/api/mobile/album-queue')
+  },
+
+  enqueuePhoneAlbums(payload) {
+    return requestJson('/api/mobile/album-queue', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  ackPhoneAlbumQueue(payload = {}) {
+    return requestJson('/api/mobile/album-queue/ack', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  removePhoneAlbumQueueItem(id) {
+    return requestJson(`/api/mobile/album-queue/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  getPhoneAlbums() {
+    return requestJson('/api/mobile/phone-albums')
+  },
+
+  savePhoneAlbums(payload) {
+    return requestJson('/api/mobile/phone-albums', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  deletePhoneAlbum(name) {
+    return requestJson(`/api/mobile/phone-albums/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  listVolumes() {
+    return requestJson('/api/volumes')
+  },
+
   scanDuplicates({ includeDisk = true } = {}) {
     return requestJson(`/api/duplicates?includeDisk=${includeDisk ? 'true' : 'false'}`)
   },
@@ -138,17 +204,20 @@ export const api = {
     })
   },
 
-  deleteVideo(id, { deleteFile = false } = {}) {
-    const q = deleteFile ? '?deleteFile=true' : ''
+  deleteVideo(id, { deleteFile = false, deletePhone = false } = {}) {
+    const params = new URLSearchParams()
+    if (deleteFile) params.set('deleteFile', 'true')
+    if (deletePhone) params.set('deletePhone', 'true')
+    const q = params.toString() ? `?${params.toString()}` : ''
     return requestJson(`/api/videos/${encodeURIComponent(id)}${q}`, {
       method: 'DELETE',
     })
   },
 
-  batchDeleteVideos(videoIds, { deleteFile = false } = {}) {
+  batchDeleteVideos(videoIds, { deleteFile = false, deletePhone = false } = {}) {
     return requestJson('/api/videos/batch-delete', {
       method: 'POST',
-      body: JSON.stringify({ videoIds, deleteFile }),
+      body: JSON.stringify({ videoIds, deleteFile, deletePhone }),
     })
   },
 
@@ -184,7 +253,7 @@ export const api = {
     })
   },
 
-  uploadVideoFile(file, { title, onProgress } = {}) {
+  uploadVideoFile(file, { title, collectionId = '', onProgress } = {}) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest()
       xhr.open('POST', '/api/videos/upload')
@@ -195,6 +264,9 @@ export const api = {
       }
       if (title) {
         xhr.setRequestHeader('X-Video-Title', encodeURIComponent(title))
+      }
+      if (collectionId) {
+        xhr.setRequestHeader('X-Collection-Id', encodeURIComponent(collectionId))
       }
 
       xhr.upload.onprogress = (event) => {

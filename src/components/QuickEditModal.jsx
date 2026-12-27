@@ -20,6 +20,7 @@ export function QuickEditModal({
   onClose,
   onSaved,
   onDeleted,
+  onRequestPhoneAlbum,
   onCategoriesUpdated,
 }) {
   const titleInputRef = useRef(null)
@@ -459,14 +460,30 @@ export function QuickEditModal({
           {error && <div className="alert-error">{error}</div>}
 
           <footer className="modal-footer" style={{ justifyContent: 'space-between' }}>
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              onClick={() => setShowDeleteModal(true)}
-              disabled={saving}
-            >
-              <Icon name="trash" size={14} /> Xóa video...
-            </button>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => setShowDeleteModal(true)}
+                disabled={saving}
+              >
+                <Icon name="trash" size={14} /> Xóa...
+              </button>
+              {onRequestPhoneAlbum && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    onClose()
+                    onRequestPhoneAlbum(video)
+                  }}
+                  disabled={saving}
+                  title="Đưa video này vào 1 hoặc nhiều Album trên iPhone Photos"
+                >
+                  <Icon name="smartphone" size={14} /> Album iPhone
+                </button>
+              )}
+            </div>
             <div className="btn-row">
               <button type="button" className="btn btn-secondary" onClick={onClose} disabled={saving}>
                 Hủy

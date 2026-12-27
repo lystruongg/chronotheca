@@ -17,6 +17,7 @@ export function FolderScannerModal({
   defaultCollectionId = '',
   onClose,
   onScanned,
+  onOpenMobileConnect,
 }) {
   const [folderPath, setFolderPath] = useState('')
   const [localDestDir, setLocalDestDir] = useState('')
@@ -121,6 +122,11 @@ export function FolderScannerModal({
       ? collectionMap.get(collectionTarget) || null
       : null
 
+  const effectiveMtpDest =
+    localDestDir.trim() ||
+    (selectedCol?.linkedFolderPath && selectedCol?.folderExists ? selectedCol.linkedFolderPath : '')
+  const mtpMissingDest = isMtp && !effectiveMtpDest
+
   return (
     <div className="modal-backdrop" onClick={() => !scanning && onClose()}>
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
@@ -165,7 +171,12 @@ export function FolderScannerModal({
             >
               <Icon name="folderOpen" size={16} /> Chọn...
             </button>
-            <button type="submit" className="btn btn-primary" disabled={scanning || !folderPath.trim()}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={scanning || !folderPath.trim() || mtpMissingDest}
+              title={mtpMissingDest ? 'Hãy chọn thư mục lưu trên máy tính trước khi nhập' : undefined}
+            >
               <Icon name="folder" size={16} />
               {scanning ? (isMtp ? 'Đang chép...' : 'Đang quét...') : isMtp ? 'Nhập' : 'Quét'}
             </button>
@@ -228,17 +239,36 @@ export function FolderScannerModal({
 
           {isMtp && (
             <div className="mtp-dest-box">
-              <div className="mtp-dest-title">
-                <Icon name="info" size={14} /> Chế độ nhập từ điện thoại (MTP)
+              <div className="mtp-dest-title" style={{ justifyContent: 'space-between', width: '100%' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Icon name="info" size={14} /> Chế độ nhập từ điện thoại (MTP)
+                </span>
+                {onOpenMobileConnect && (
+                  <button
+                    type="button"
+                    className="inline-col-link"
+                    style={{ fontSize: 11.5 }}
+                    onClick={() => {
+                      onClose()
+                      onOpenMobileConnect()
+                    }}
+                  >
+                    Dùng Wi-Fi + QR (không cần cáp) →
+                  </button>
+                )}
               </div>
               <p className="muted-note" style={{ fontSize: 12 }}>
-                Windows chỉ cho đọc điện thoại qua giao thức MTP (không có ổ đĩa thật và sẽ mất kết nối khi rút cáp). Chronotheca sẽ tự chép các clip mới vào thư mục cục bộ dưới đây rồi liên kết vào kho (tự bỏ qua clip đã chép trước đó).
+                iOS/MTP khóa chỉ-đọc qua cáp USB Windows nên không thể phát hay sửa trực tiếp trên điện thoại. Chronotheca <strong>không tự xả rác vào ổ C</strong> — hãy chọn thư mục lưu thật trên máy tính (hoặc chọn Bộ sưu tập đã gắn thư mục gốc).
               </p>
               <div className="folder-form" style={{ marginTop: 4 }}>
                 <input
                   type="text"
                   className="text-input"
-                  placeholder="Để trống để lưu tự động vào Videos\Chronotheca Imports\..."
+                  placeholder={
+                    selectedCol?.linkedFolderPath && selectedCol?.folderExists
+                      ? `Tự động lưu vào bộ "${selectedCol.name}": ${selectedCol.linkedFolderPath}`
+                      : 'Bắt buộc chọn nơi lưu (vd: G:\\film hoặc E:\\Clips)...'
+                  }
                   value={localDestDir}
                   onChange={(e) => setLocalDestDir(e.target.value)}
                   disabled={scanning}

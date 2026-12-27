@@ -21,12 +21,14 @@ export function VideoPlayerModal({
   collections = [],
   activeCollection = null,
   activeCollectionTags = [],
+  isRemoteClient = false,
   onSelectVideo,
   onMinimize,
   onClose,
   onVideoChanged,
   onCategoriesUpdated,
   onCollectionTagsChanged,
+  onRequestPhoneAlbum,
   onVideoDeleted,
 }) {
   const videoRef = useRef(null)
@@ -1221,19 +1223,29 @@ export function VideoPlayerModal({
                         >
                           <Icon name="clock" size={14} /> Xem sau
                         </button>
+                        {!isRemoteClient && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            title="Mở thư mục chứa tệp video trong File Explorer"
+                            onClick={async () => {
+                              try {
+                                await api.revealVideoFile(detail.id)
+                              } catch (err) {
+                                showToast(err.message || 'Không mở được thư mục')
+                              }
+                            }}
+                          >
+                            <Icon name="folderOpen" size={14} /> Mở thư mục
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          title="Mở thư mục chứa tệp video trong File Explorer"
-                          onClick={async () => {
-                            try {
-                              await api.revealVideoFile(detail.id)
-                            } catch (err) {
-                              showToast(err.message || 'Không mở được thư mục')
-                            }
-                          }}
+                          title="Đưa video này vào 1 hoặc nhiều Album trên iPhone Photos"
+                          onClick={() => onRequestPhoneAlbum?.(detail)}
                         >
-                          <Icon name="folderOpen" size={14} /> Mở thư mục
+                          <Icon name="smartphone" size={14} /> Album iPhone
                         </button>
                         <button
                           type="button"

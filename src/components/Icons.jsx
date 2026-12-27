@@ -357,6 +357,23 @@ export function Icon({ name, size = 18, className = '', filled = false }) {
           <path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z" />
         </svg>
       )
+    case 'smartphone':
+      return (
+        <svg {...props}>
+          <rect x="6" y="2" width="12" height="20" rx="2.5" />
+          <path d="M12 18h.01" />
+        </svg>
+      )
+    case 'usb':
+      return (
+        <svg {...props}>
+          <circle cx="10" cy="7" r="1.5" />
+          <circle cx="4" cy="20" r="1.5" />
+          <path d="M4.7 19.3 19 5M21 3l-3 1 2 2 1-3Z" />
+          <path d="M9.26 7.68 5 12l2 5M10 14l5 2 3.5-3.5" />
+          <path d="m18 12 1-1 1 1-1 1-1-1Z" />
+        </svg>
+      )
     default:
       return null
   }

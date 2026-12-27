@@ -16,6 +16,7 @@ export function BatchActionBar({
   onCategoriesUpdated,
   onRequestMove,
   onRequestRename,
+  onRequestPhoneAlbum,
   onRequestDelete,
 }) {
   const barRef = useRef(null)
@@ -226,35 +227,6 @@ export function BatchActionBar({
           )}
         </div>
 
-        {/* Move selected videos to another collection (with disk file move) */}
-        {collections.length > 0 && (
-          <button
-            type="button"
-            className="btn btn-rose btn-sm"
-            disabled={busy}
-            onClick={() => {
-              setOpenMenu('')
-              onRequestMove?.()
-            }}
-            title="Chuyển các video đã chọn sang bộ sưu tập khác (có thể di chuyển luôn tệp gốc trên ổ đĩa)"
-          >
-            <Icon name="folderOpen" size={14} /> Chuyển bộ
-          </button>
-        )}
-
-        {/* Remove from current collection */}
-        {activeCollection && (
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={busy}
-            onClick={handleRemoveFromActiveCollection}
-            title={`Chỉ gỡ khỏi "${activeCollection.name}", không xóa video`}
-          >
-            Gỡ khỏi bộ này
-          </button>
-        )}
-
         {/* Quick Set Category */}
         <div className="popover-anchor">
           <button
@@ -310,16 +282,101 @@ export function BatchActionBar({
           )}
         </div>
 
-        {/* Quick Set Series */}
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={busy}
+          onClick={() => {
+            setOpenMenu('')
+            onRequestPhoneAlbum?.()
+          }}
+          title="Đưa các video đã chọn vào 1 hoặc nhiều Album trên iPhone Photos (chống trùng lặp)"
+        >
+          <Icon name="smartphone" size={14} /> Album iPhone
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={busy}
+          onClick={() => {
+            setOpenMenu('')
+            onRequestRename?.()
+          }}
+          title="Đổi tên hàng loạt theo mẫu (vd: Tập 01, Tập 02...)"
+        >
+          <Icon name="edit" size={14} /> Đổi tên
+        </button>
+
+        {/* Secondary Actions grouped neatly into "Thêm ▾" to keep dock compact */}
         <div className="popover-anchor">
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className={`btn btn-sm ${openMenu === 'more' || openMenu === 'series' ? 'btn-rose' : 'btn-secondary'}`}
             disabled={busy}
-            onClick={() => setOpenMenu((m) => (m === 'series' ? '' : 'series'))}
+            onClick={() => setOpenMenu((m) => (m === 'more' ? '' : 'more'))}
           >
-            Series
+            Thêm ▾
           </button>
+
+          {openMenu === 'more' && (
+            <div className="quick-popover batch-popover-up batch-more-popover">
+              <div className="quick-popover-list">
+                {collections.length > 0 && (
+                  <button
+                    type="button"
+                    className="quick-popover-item"
+                    disabled={busy}
+                    onClick={() => {
+                      setOpenMenu('')
+                      onRequestMove?.()
+                    }}
+                  >
+                    <Icon name="folderOpen" size={14} />
+                    <span>Chuyển bộ &amp; thư mục...</span>
+                  </button>
+                )}
+                {activeCollection && (
+                  <button
+                    type="button"
+                    className="quick-popover-item"
+                    disabled={busy}
+                    onClick={handleRemoveFromActiveCollection}
+                  >
+                    <Icon name="close" size={14} />
+                    <span>Gỡ khỏi &ldquo;{activeCollection.name}&rdquo;</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="quick-popover-item"
+                  disabled={busy}
+                  onClick={() => setOpenMenu('series')}
+                >
+                  <Icon name="layers" size={14} />
+                  <span>Gom vào Series...</span>
+                </button>
+                <button
+                  type="button"
+                  className="quick-popover-item"
+                  disabled={busy}
+                  onClick={handleBatchFavorite}
+                >
+                  <Icon name="heart" size={14} />
+                  <span>Đánh dấu Yêu thích</span>
+                </button>
+                <button
+                  type="button"
+                  className="quick-popover-item"
+                  disabled={busy}
+                  onClick={handleBatchWatchLater}
+                >
+                  <Icon name="clock" size={14} />
+                  <span>Thêm vào Xem sau</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {openMenu === 'series' && (
             <div className="quick-popover batch-popover-up">
@@ -346,39 +403,6 @@ export function BatchActionBar({
             </div>
           )}
         </div>
-
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          disabled={busy}
-          onClick={() => {
-            setOpenMenu('')
-            onRequestRename?.()
-          }}
-          title="Đổi tên hàng loạt theo mẫu (vd: Tập 01, Tập 02...)"
-        >
-          <Icon name="edit" size={14} /> Đổi tên
-        </button>
-
-        <button
-          type="button"
-          className="icon-btn"
-          disabled={busy}
-          title="Đánh dấu Yêu thích tất cả video đã chọn"
-          onClick={handleBatchFavorite}
-        >
-          <Icon name="heart" size={16} />
-        </button>
-
-        <button
-          type="button"
-          className="icon-btn"
-          disabled={busy}
-          title="Thêm tất cả video đã chọn vào Xem sau"
-          onClick={handleBatchWatchLater}
-        >
-          <Icon name="clock" size={16} />
-        </button>
 
         <button
           type="button"

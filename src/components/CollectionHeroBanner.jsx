@@ -69,12 +69,14 @@ export function CollectionHeroBanner({
   collectionTagsCount = 0,
   showColTagTools = false,
   pickingFiles = false,
+  isRemoteClient = false,
   hasActiveFilters = false,
   onEditCollection,
   onCoverUpdated,
   onPlayAll,
   onImportFiles,
   onScanFolder,
+  onSendToPhoneAlbum,
   onToggleTagTools,
   onClearFilters,
 }) {
@@ -401,6 +403,14 @@ export function CollectionHeroBanner({
               </span>
             </>
           )}
+          {collection.isVolumeOffline && (
+            <>
+              <span>•</span>
+              <span className="badge-usb-offline">
+                USB đã rút ({collection.linkedVolumeLabel || collection.linkedVolumeDrive || 'USB'}) — cắm lại sẽ tự hiện {collection.offlineVideoCount} video
+              </span>
+            </>
+          )}
           {canDragReorder && (
             <>
               <span>•</span>
@@ -420,18 +430,35 @@ export function CollectionHeroBanner({
             className="btn btn-secondary btn-sm"
             onClick={onImportFiles}
             disabled={pickingFiles}
-            title={`Chọn video từ máy để thêm thẳng vào "${collection.name}"`}
+            title={
+              isRemoteClient
+                ? `Tải clip lên thẳng "${collection.name}"`
+                : `Chọn video từ máy để thêm thẳng vào "${collection.name}"`
+            }
           >
-            <Icon name="folderOpen" size={14} /> Nhập vào bộ
+            <Icon name={isRemoteClient ? 'upload' : 'folderOpen'} size={14} />{' '}
+            {isRemoteClient ? 'Tải vào bộ' : 'Nhập vào bộ'}
           </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={onScanFolder}
-            title={`Quét thư mục trên máy vào thẳng "${collection.name}"`}
-          >
-            <Icon name="folderPlus" size={14} /> Quét vào bộ
-          </button>
+          {!isRemoteClient && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onScanFolder}
+              title={`Quét thư mục trên máy vào thẳng "${collection.name}"`}
+            >
+              <Icon name="folderPlus" size={14} /> Quét vào bộ
+            </button>
+          )}
+          {displayedCount > 0 && onSendToPhoneAlbum && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onSendToPhoneAlbum}
+              title={`Đưa toàn bộ ${displayedCount} video trong "${collection.name}" vào Album trên iPhone Photos`}
+            >
+              <Icon name="smartphone" size={14} /> Album iPhone
+            </button>
+          )}
           <button
             type="button"
             className={`btn btn-sm ${showColTagTools || collectionTagsCount > 0 ? 'btn-rose' : 'btn-secondary'}`}

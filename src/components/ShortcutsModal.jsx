@@ -19,6 +19,7 @@ const GROUPS = [
       { keys: ['Nhấp đúp tên'], desc: 'Đổi tên video ngay trên thẻ & lưu xuống tệp gốc' },
       { keys: ['E'], desc: 'Mở hộp thoại Sửa nhanh chi tiết video đang focus' },
       { keys: ['C'], desc: 'Mở nhanh hộp gán Bộ sưu tập cho video đang focus' },
+      { keys: ['A'], desc: 'Đưa video đang focus vào Album trên iPhone Photos' },
       { keys: ['F'], desc: 'Đánh dấu / Bỏ Yêu thích' },
       { keys: ['W'], desc: 'Thêm / Bỏ khỏi Xem sau' },
       { keys: ['Del'], desc: 'Xóa video đang chọn hoặc đang focus' },

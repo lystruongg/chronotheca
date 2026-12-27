@@ -3,7 +3,9 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_CATEGORIES } from './categories.js'
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data')
+export const DATA_DIR = process.env.CHRONOTHECA_DATA_DIR
+  ? path.resolve(process.env.CHRONOTHECA_DATA_DIR)
+  : path.resolve(process.cwd(), 'data')
 export const VIDEOS_DIR = path.join(DATA_DIR, 'videos')
 export const THUMBS_DIR = path.join(DATA_DIR, 'thumbnails')
 export const SUBTITLES_DIR = path.join(DATA_DIR, 'subtitles')
@@ -152,6 +154,47 @@ db.exec(`
     is_builtin INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS storage_volumes (
+    volume_serial TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    drive_letter TEXT NOT NULL DEFAULT '',
+    drive_type INTEGER NOT NULL DEFAULT 3,
+    is_removable INTEGER NOT NULL DEFAULT 0,
+    is_online INTEGER NOT NULL DEFAULT 1,
+    last_seen_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS phone_delete_queue (
+    id TEXT PRIMARY KEY,
+    video_title TEXT NOT NULL DEFAULT '',
+    phone_asset_name TEXT NOT NULL,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    recorded_at TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS phone_album_queue (
+    id TEXT PRIMARY KEY,
+    video_id TEXT NOT NULL,
+    album_name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS phone_album_synced (
+    video_id TEXT NOT NULL,
+    album_name TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (video_id, album_name),
+    FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS phone_albums (
+    name TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'iphone',
+    updated_at TEXT NOT NULL
+  );
 `)
 
 // Safe schema migration for existing databases
@@ -170,12 +213,27 @@ if (!videoColumns.has('category_id')) {
 if (!videoColumns.has('series_name')) {
   db.exec(`ALTER TABLE videos ADD COLUMN series_name TEXT NOT NULL DEFAULT ''`)
 }
+if (!videoColumns.has('volume_serial')) {
+  db.exec(`ALTER TABLE videos ADD COLUMN volume_serial TEXT NOT NULL DEFAULT ''`)
+}
+if (!videoColumns.has('volume_rel_path')) {
+  db.exec(`ALTER TABLE videos ADD COLUMN volume_rel_path TEXT NOT NULL DEFAULT ''`)
+}
+if (!videoColumns.has('phone_asset_name')) {
+  db.exec(`ALTER TABLE videos ADD COLUMN phone_asset_name TEXT NOT NULL DEFAULT ''`)
+}
 
 const folderColumns = new Set(
   db.prepare(`PRAGMA table_info(watch_folders)`).all().map((c) => c.name),
 )
 if (!folderColumns.has('default_collection_id')) {
   db.exec(`ALTER TABLE watch_folders ADD COLUMN default_collection_id TEXT NOT NULL DEFAULT ''`)
+}
+if (!folderColumns.has('volume_serial')) {
+  db.exec(`ALTER TABLE watch_folders ADD COLUMN volume_serial TEXT NOT NULL DEFAULT ''`)
+}
+if (!folderColumns.has('volume_rel_path')) {
+  db.exec(`ALTER TABLE watch_folders ADD COLUMN volume_rel_path TEXT NOT NULL DEFAULT ''`)
 }
 
 const collectionColumns = new Set(
@@ -189,6 +247,12 @@ if (!collectionColumns.has('cover_image_file')) {
 }
 if (!collectionColumns.has('linked_folder_path')) {
   db.exec(`ALTER TABLE collections ADD COLUMN linked_folder_path TEXT NOT NULL DEFAULT ''`)
+}
+if (!collectionColumns.has('linked_volume_serial')) {
+  db.exec(`ALTER TABLE collections ADD COLUMN linked_volume_serial TEXT NOT NULL DEFAULT ''`)
+}
+if (!collectionColumns.has('linked_volume_rel_path')) {
+  db.exec(`ALTER TABLE collections ADD COLUMN linked_volume_rel_path TEXT NOT NULL DEFAULT ''`)
 }
 
 db.exec(`CREATE INDEX IF NOT EXISTS idx_videos_category ON videos(category_id)`)
@@ -305,7 +369,32 @@ export function hydrateVideo(row, { collectionId = '' } = {}) {
   const subtitleCount =
     db.prepare(`SELECT COUNT(*) AS cnt FROM subtitles WHERE video_id = ?`).get(row.id)?.cnt ?? 0
 
-  const fileMissing = !row.storage_path || !fs.existsSync(row.storage_path)
+  const volRow = row.volume_serial
+    ? db
+        .prepare(
+          `SELECT label, drive_letter AS driveLetter, is_online AS isOnline, is_removable AS isRemovable
+           FROM storage_volumes WHERE volume_serial = ?`,
+        )
+        .get(row.volume_serial)
+    : null
+
+  let isVolumeOffline = Boolean(volRow && volRow.isOnline === 0)
+  let volumeDriveLetter = volRow?.driveLetter || ''
+  if (!isVolumeOffline && process.platform === 'win32' && row.storage_path) {
+    const driveMatch = /^([a-zA-Z]):[\\/]/.exec(row.storage_path)
+    const sysDrive = (process.env.SystemDrive || 'C:').toUpperCase()
+    if (driveMatch) {
+      const letter = `${driveMatch[1].toUpperCase()}:`
+      if (!volumeDriveLetter) volumeDriveLetter = letter
+      if (letter !== sysDrive && !fs.existsSync(`${letter}\\`)) {
+        isVolumeOffline = true
+      }
+    }
+  }
+
+  const fileMissing = isVolumeOffline
+    ? false
+    : !row.storage_path || !fs.existsSync(row.storage_path)
 
   let previewFrames = []
   try {
@@ -325,6 +414,11 @@ export function hydrateVideo(row, { collectionId = '' } = {}) {
 
   const category = getCategoryById(row.category_id || 'other')
 
+  const syncedPhoneAlbums = db
+    .prepare(`SELECT album_name FROM phone_album_synced WHERE video_id = ? ORDER BY album_name ASC`)
+    .all(row.id)
+    .map((r) => r.album_name)
+
   return {
     id: row.id,
     title: row.title,
@@ -334,8 +428,14 @@ export function hydrateVideo(row, { collectionId = '' } = {}) {
     category,
     seriesName: row.series_name || '',
     filename: row.filename,
+    phoneAssetName: row.phone_asset_name || '',
+    syncedPhoneAlbums,
     storagePath: row.storage_path,
     fileMissing,
+    isVolumeOffline,
+    volumeSerial: row.volume_serial || '',
+    volumeLabel: volRow?.label || '',
+    volumeDriveLetter,
     sourceType: row.source_type,
     mimeType: row.mime_type,
     fileSize: row.file_size,

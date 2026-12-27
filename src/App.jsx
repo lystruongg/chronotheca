@@ -13,7 +13,9 @@ import { FilterPopover } from './components/FilterPopover'
 import { FolderScannerModal } from './components/FolderScannerModal'
 import { Icon } from './components/Icons'
 import { MiniPlayer } from './components/MiniPlayer'
+import { MobileConnectModal } from './components/MobileConnectModal'
 import { MoveToCollectionModal } from './components/MoveToCollectionModal'
+import { PhoneAlbumModal } from './components/PhoneAlbumModal'
 import { QuickEditModal } from './components/QuickEditModal'
 import { SeriesStackCard } from './components/SeriesStackCard'
 import { ShortcutsModal } from './components/ShortcutsModal'
@@ -82,6 +84,7 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState('all')
   const [watchStatus, setWatchStatus] = useState('all')
   const [durationFilter, setDurationFilter] = useState('all')
+  const [includeOffline, setIncludeOffline] = useState(false)
   const [sort, setSort] = useState('recorded_desc')
   const [layout, setLayout] = useState('grid')
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -108,6 +111,10 @@ export default function App() {
   const [tags, setTags] = useState([])
   const [toolsInfo, setToolsInfo] = useState({ ffmpeg: false, ffprobe: false })
   const [watcherCount, setWatcherCount] = useState(0)
+  const [phoneDeleteQueueCount, setPhoneDeleteQueueCount] = useState(0)
+  const [phoneAlbumQueueCount, setPhoneAlbumQueueCount] = useState(0)
+  const [phoneAlbumVideos, setPhoneAlbumVideos] = useState(null)
+  const [mobileConnectTab, setMobileConnectTab] = useState('')
   const [loading, setLoading] = useState(true)
   const [serverError, setServerError] = useState('')
 
@@ -126,6 +133,7 @@ export default function App() {
   const [showCollectionModal, setShowCollectionModal] = useState(false)
   const [editingCollection, setEditingCollection] = useState(null)
   const [showDuplicatesModal, setShowDuplicatesModal] = useState(false)
+  const [showMobileConnect, setShowMobileConnect] = useState(false)
   const [showCommandPalette, setShowCommandPalette] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [focusedVideoId, setFocusedVideoId] = useState('')
@@ -204,6 +212,7 @@ export default function App() {
       status: statusFilter,
       watchStatus,
       durationFilter,
+      includeOffline: includeOffline ? '1' : '',
       sort: effectiveSort,
     })
   }, [
@@ -218,6 +227,7 @@ export default function App() {
     statusFilter,
     watchStatus,
     durationFilter,
+    includeOffline,
     sort,
   ])
 
@@ -266,6 +276,12 @@ export default function App() {
         setCategories(catRes.categories || [])
         if (healthRes.tools) setToolsInfo(healthRes.tools)
         if (typeof healthRes.watcherCount === 'number') setWatcherCount(healthRes.watcherCount)
+        if (typeof healthRes.phoneDeleteQueueCount === 'number') {
+          setPhoneDeleteQueueCount(healthRes.phoneDeleteQueueCount)
+        }
+        if (typeof healthRes.phoneAlbumQueueCount === 'number') {
+          setPhoneAlbumQueueCount(healthRes.phoneAlbumQueueCount)
+        }
       })
       .catch(() => {})
     return () => {
@@ -292,6 +308,37 @@ export default function App() {
         } else if (msg.type === 'video-renamed') {
           refreshAll({ silent: true })
           notify(`Phát hiện đổi tên trên máy: "${msg.oldTitle}" → "${msg.newTitle}"`)
+        } else if (msg.type === 'volume-offline') {
+          refreshAll({ silent: true })
+          notify(
+            `Đã rút USB "${msg.label || msg.driveLetter}": tạm ẩn ${msg.videoCount || 0} video (dữ liệu được bảo toàn)`,
+          )
+        } else if (msg.type === 'volume-online') {
+          refreshAll({ silent: true })
+          const extraNew = msg.addedCount > 0 ? ` • thêm ${msg.addedCount} video mới` : ''
+          const remapped =
+            msg.remappedCount > 0 && msg.oldDriveLetter
+              ? ` (tự cập nhật từ ${msg.oldDriveLetter})`
+              : ''
+          notify(
+            `Đã kết nối lại USB "${msg.label || msg.driveLetter}" (${msg.driveLetter}): khôi phục ${msg.restoredCount || 0} video${extraNew}${remapped}`,
+          )
+        } else if (msg.type === 'video-updated' || msg.type === 'video-deleted') {
+          refreshAll({ silent: true })
+          api
+            .getPhoneDeleteQueue()
+            .then((q) => setPhoneDeleteQueueCount(q.count || 0))
+            .catch(() => {})
+        } else if (msg.type === 'phone-delete-queue-updated') {
+          api
+            .getPhoneDeleteQueue()
+            .then((q) => setPhoneDeleteQueueCount(q.count || 0))
+            .catch(() => {})
+        } else if (msg.type === 'phone-album-queue-updated') {
+          api
+            .getPhoneAlbumQueue()
+            .then((q) => setPhoneAlbumQueueCount(q.count || 0))
+            .catch(() => {})
         } else if (msg.type === 'video-missing') {
           refreshAll({ silent: true })
         }
@@ -343,6 +390,7 @@ export default function App() {
     const missing = videos.filter(
       (v) =>
         !v.fileMissing &&
+        !v.isVolumeOffline &&
         (!v.thumbnailUrl || (v.previewFrames || []).length === 0 || v.duration === 0) &&
         !analyzingIdsRef.current.has(v.id),
     )
@@ -655,7 +703,16 @@ export default function App() {
     }
   }
 
+  const isRemoteClient =
+    typeof window !== 'undefined' &&
+    !['localhost', '127.0.0.1', '::1'].includes(window.location.hostname)
+
   const handlePickNativeFiles = async () => {
+    // On iPhone / Android / remote LAN browser, open Mobile Wi-Fi Upload instead of Windows PowerShell picker!
+    if (isRemoteClient) {
+      setShowUpload(true)
+      return
+    }
     if (pickingFiles) return
     setPickingFiles(true)
     try {
@@ -763,8 +820,11 @@ export default function App() {
         showCollectionModal ||
         editingCollection ||
         showDuplicatesModal ||
+        showMobileConnect ||
         showCommandPalette ||
-        showShortcuts
+        showShortcuts ||
+        showMobileConnect ||
+        phoneAlbumVideos
       ) {
         return
       }
@@ -851,6 +911,9 @@ export default function App() {
           const el = document.querySelector(`[data-video-id="${CSS.escape(targetVideo.id)}"]`)
           el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
         })
+      } else if (lower === 'a') {
+        e.preventDefault()
+        setPhoneAlbumVideos([targetVideo])
       } else if (lower === 'f') {
         e.preventDefault()
         handleToggleFavorite(targetVideo)
@@ -899,12 +962,14 @@ export default function App() {
     miniSession,
     moveVideosList,
     notify,
+    phoneAlbumVideos,
     quickEditVideo,
     selectedVideoIds.length,
     selectionMode,
     showCollectionModal,
     showCommandPalette,
     showDuplicatesModal,
+    showMobileConnect,
     showFolderScanner,
     showShortcuts,
     showUpload,
@@ -1003,6 +1068,12 @@ export default function App() {
         if (msg) notify(msg)
       }}
       onOpen={(v) => {
+        if (v.isVolumeOffline) {
+          notify(
+            `USB "${v.volumeLabel || v.volumeDriveLetter || 'rời'}" đang rút — hãy cắm lại để phát "${v.title}"`,
+          )
+          return
+        }
         setMiniSession(null)
         setCustomPlayQueue(null)
         setActiveVideoId(v.id)
@@ -1103,6 +1174,7 @@ export default function App() {
     no_collection: 'Chưa vào bộ sưu tập',
     unsynced: 'Chưa lưu tệp gốc',
     no_series: 'Chưa có Series',
+    from_iphone: 'Từ iPhone Photos',
   }
   const WATCH_LABELS = {
     unwatched: 'Chưa xem',
@@ -1179,32 +1251,44 @@ export default function App() {
             className="btn btn-primary full-width"
             onClick={handlePickNativeFiles}
             disabled={pickingFiles}
-            title="Chọn video trực tiếp từ Downloads hoặc bất kỳ đâu trên máy (liên kết trực tiếp, không sao chép)"
+            title={
+              isRemoteClient
+                ? 'Tải clip từ điện thoại lên kho Chronotheca qua Wi-Fi'
+                : 'Chọn video trực tiếp từ Downloads hoặc bất kỳ đâu trên máy (liên kết trực tiếp, không sao chép)'
+            }
           >
-            <Icon name="folderOpen" size={16} />
-            <span className="sidebar-label">{pickingFiles ? 'Đang mở hộp thoại...' : 'Nhập video từ máy'}</span>
+            <Icon name={isRemoteClient ? 'upload' : 'folderOpen'} size={16} />
+            <span className="sidebar-label">
+              {isRemoteClient
+                ? 'Tải clip lên kho'
+                : pickingFiles
+                  ? 'Đang mở hộp thoại...'
+                  : 'Nhập video từ máy'}
+            </span>
           </button>
-          <div className="sidebar-cta-row">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              style={{ flex: 1 }}
-              onClick={() => setShowFolderScanner(true)}
-              title="Quét và liên kết nguyên thư mục video trên máy"
-            >
-              <Icon name="folder" size={16} />
-              <span className="sidebar-label">Quét thư mục</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-icon-sq"
-              onClick={handleRescanAllFolders}
-              disabled={rescanningFolders}
-              title="Quét lại toàn bộ thư mục đã liên kết để cập nhật video mới"
-            >
-              <Icon name="refresh" size={16} />
-            </button>
-          </div>
+          {!isRemoteClient && (
+            <div className="sidebar-cta-row">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ flex: 1 }}
+                onClick={() => setShowFolderScanner(true)}
+                title="Quét và liên kết nguyên thư mục video trên máy"
+              >
+                <Icon name="folder" size={16} />
+                <span className="sidebar-label">Quét thư mục</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon-sq"
+                onClick={handleRescanAllFolders}
+                disabled={rescanningFolders}
+                title="Quét lại toàn bộ thư mục đã liên kết để cập nhật video mới"
+              >
+                <Icon name="refresh" size={16} />
+              </button>
+            </div>
+          )}
         </div>
 
         <nav className="sidebar-nav">
@@ -1289,12 +1373,25 @@ export default function App() {
                   >
                     <span className="col-dot" style={{ background: col.color }} />
                     <span className="truncate sidebar-label">{col.name}</span>
-                    {col.linkedFolderPath && (
-                      <span className="nav-folder-dot sidebar-label" title={col.linkedFolderPath}>
-                        <Icon name="folder" size={11} />
+                    {col.isVolumeOffline ? (
+                      <span
+                        className="nav-usb-offline sidebar-label"
+                        title={`USB "${col.linkedVolumeLabel || col.linkedVolumeDrive || 'rời'}" đang rút (${col.offlineVideoCount} video được bảo toàn)`}
+                      >
+                        <Icon name="usb" size={11} />
                       </span>
+                    ) : (
+                      col.linkedFolderPath && (
+                        <span className="nav-folder-dot sidebar-label" title={col.linkedFolderPath}>
+                          <Icon name="folder" size={11} />
+                        </span>
+                      )
                     )}
-                    <em className="nav-badge">{col.videoCount}</em>
+                    <em className="nav-badge">
+                      {col.isVolumeOffline && col.videoCount === 0
+                        ? `${col.offlineVideoCount}`
+                        : col.videoCount}
+                    </em>
                   </button>
                   <div className="nav-item-actions">
                     <button
@@ -1420,7 +1517,7 @@ export default function App() {
               ) : (
                 <button
                   type="button"
-                  className="cmd-trigger-pill"
+                  className="cmd-trigger-pill desktop-only"
                   onClick={() => setShowCommandPalette(true)}
                   title="Mở Command Palette nhảy nhanh (Ctrl+K)"
                 >
@@ -1479,6 +1576,8 @@ export default function App() {
                   resolution={resolution}
                   groupBy={groupBy}
                   stackSeries={stackSeries}
+                  includeOffline={includeOffline}
+                  offlineVideoCount={stats.offlineVideoCount || 0}
                   onChangeStatus={(val) => {
                     clearSelection()
                     setStatusFilter(val)
@@ -1497,6 +1596,7 @@ export default function App() {
                   }}
                   onChangeGroupBy={setGroupBy}
                   onToggleStackSeries={() => setStackSeries((v) => !v)}
+                  onToggleIncludeOffline={() => setIncludeOffline((v) => !v)}
                   onReset={() => {
                     clearSelection()
                     setStatusFilter('all')
@@ -1505,6 +1605,7 @@ export default function App() {
                     setResolution('all')
                     setGroupBy('none')
                     setStackSeries(true)
+                    setIncludeOffline(false)
                   }}
                   onClose={() => setShowFilterPopover(false)}
                 />
@@ -1544,7 +1645,30 @@ export default function App() {
 
             <button
               type="button"
-              className="icon-btn"
+              className="icon-btn icon-btn-badged"
+              onClick={() => {
+                setMobileConnectTab('')
+                setShowMobileConnect(true)
+              }}
+              title={
+                phoneDeleteQueueCount + phoneAlbumQueueCount > 0
+                  ? `Kết nối Điện thoại — ${phoneDeleteQueueCount} chờ xóa iPhone • ${phoneAlbumQueueCount} chờ Album iPhone`
+                  : 'Kết nối Điện thoại & Phím tắt iPhone (QR / Shortcuts)'
+              }
+            >
+              <Icon name="smartphone" size={17} />
+              {phoneDeleteQueueCount + phoneAlbumQueueCount > 0 && (
+                <span className="phone-sync-badge">
+                  {phoneDeleteQueueCount + phoneAlbumQueueCount > 99
+                    ? '99+'
+                    : phoneDeleteQueueCount + phoneAlbumQueueCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className="icon-btn desktop-only"
               onClick={() => setShowShortcuts(true)}
               title="Danh sách phím tắt (?)"
             >
@@ -1574,6 +1698,7 @@ export default function App() {
               collectionTagsCount={collectionTags.length}
               showColTagTools={showColTagTools}
               pickingFiles={pickingFiles}
+              isRemoteClient={isRemoteClient}
               hasActiveFilters={
                 selectedCategoryId !== 'all' ||
                 selectedTagId !== '' ||
@@ -1589,6 +1714,9 @@ export default function App() {
               onPlayAll={() => playQueue(displayedVideos)}
               onImportFiles={handlePickNativeFiles}
               onScanFolder={() => setShowFolderScanner(true)}
+              onSendToPhoneAlbum={() => {
+                if (displayedVideos.length > 0) setPhoneAlbumVideos(displayedVideos)
+              }}
               onToggleTagTools={() => setShowColTagTools((v) => !v)}
               onClearFilters={() => {
                 clearSelection()
@@ -2052,6 +2180,8 @@ export default function App() {
       {showUpload && (
         <UploadModal
           activeCollection={activeCollection}
+          collections={collections}
+          isRemoteClient={isRemoteClient}
           onClose={() => setShowUpload(false)}
           onCompleted={() => {
             refreshAll()
@@ -2082,8 +2212,29 @@ export default function App() {
         }}
         onRequestMove={handleBatchMove}
         onRequestRename={handleBatchRename}
+        onRequestPhoneAlbum={() => {
+          const picked = displayedVideos.filter((v) => effectiveSelectedIds.includes(v.id))
+          if (picked.length > 0) setPhoneAlbumVideos(picked)
+        }}
         onRequestDelete={handleBatchDelete}
       />
+
+      {phoneAlbumVideos && (
+        <PhoneAlbumModal
+          videos={phoneAlbumVideos}
+          collections={collections}
+          onClose={() => setPhoneAlbumVideos(null)}
+          onQueued={(msg, pendingCnt) => {
+            if (typeof pendingCnt === 'number') setPhoneAlbumQueueCount(pendingCnt)
+            clearSelection()
+            notify(msg)
+          }}
+          onOpenMobileGuide={() => {
+            setMobileConnectTab('album-sync')
+            setShowMobileConnect(true)
+          }}
+        />
+      )}
 
       {moveVideosList && (
         <MoveToCollectionModal
@@ -2135,6 +2286,9 @@ export default function App() {
           categories={categories}
           onClose={() => setQuickEditVideo(null)}
           onCategoriesUpdated={(nextCats) => setCategories(nextCats)}
+          onRequestPhoneAlbum={(vidObj) => {
+            if (vidObj) setPhoneAlbumVideos([vidObj])
+          }}
           onSaved={(updated, msg) => {
             setVideos((prev) =>
               prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)),
@@ -2157,6 +2311,30 @@ export default function App() {
           defaultCollectionId={selectedCollectionId}
           onClose={() => setShowFolderScanner(false)}
           onScanned={() => refreshAll()}
+          onOpenMobileConnect={() => setShowMobileConnect(true)}
+        />
+      )}
+
+      {showMobileConnect && (
+        <MobileConnectModal
+          collections={collections}
+          activeCollectionId={selectedCollectionId}
+          defaultTab={
+            mobileConnectTab ||
+            (phoneAlbumQueueCount > 0
+              ? 'album-sync'
+              : phoneDeleteQueueCount > 0
+                ? 'delete-sync'
+                : isRemoteClient
+                  ? 'shortcut'
+                  : 'qr')
+          }
+          onQueueChanged={(cnt) => setPhoneDeleteQueueCount(cnt)}
+          onAlbumQueueChanged={(cnt) => setPhoneAlbumQueueCount(cnt)}
+          onClose={() => {
+            setShowMobileConnect(false)
+            setMobileConnectTab('')
+          }}
         />
       )}
 
@@ -2259,6 +2437,7 @@ export default function App() {
           collections={collections}
           activeCollection={activeCollection}
           activeCollectionTags={collectionTags}
+          isRemoteClient={isRemoteClient}
           onSelectVideo={(id) => setActiveVideoId(id)}
           onMinimize={(session) => {
             setActiveVideoId(null)
@@ -2274,6 +2453,9 @@ export default function App() {
           }}
           onCategoriesUpdated={(nextCats) => setCategories(nextCats)}
           onCollectionTagsChanged={(nextTags) => setCollectionTags(nextTags)}
+          onRequestPhoneAlbum={(vidObj) => {
+            if (vidObj) setPhoneAlbumVideos([vidObj])
+          }}
           onVideoDeleted={(deletedId, msg) => {
             setActiveVideoId(null)
             setVideos((prev) => prev.filter((item) => item.id !== deletedId))

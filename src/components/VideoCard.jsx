@@ -160,7 +160,15 @@ export function VideoCard({
       onToggleSelect?.(video.id, e.shiftKey)
       return
     }
-    // Delay single-click play slightly so double-click cleanly enters inline rename without opening player
+    // On touch devices (iPhone/Android), open instantly without 200ms desktop double-click delay
+    const isTouch =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches
+    if (isTouch) {
+      onOpen(video)
+      return
+    }
+    // Delay single-click play slightly on desktop so double-click cleanly enters inline rename
     if (titleClickTimerRef.current) clearTimeout(titleClickTimerRef.current)
     titleClickTimerRef.current = setTimeout(() => {
       titleClickTimerRef.current = null
@@ -184,6 +192,17 @@ export function VideoCard({
   const primaryCol = (video.collections || [])[0] || null
   const extraColCount = Math.max(0, (video.collections || []).length - 1)
   const hasPopover = effectiveColOpen || showTagPicker || showCatPicker
+  const hasPhoneLink = Boolean(
+    video.phoneAssetName || (video.syncedPhoneAlbums && video.syncedPhoneAlbums.length > 0),
+  )
+  const phoneBadgeTooltip = [
+    video.phoneAssetName ? `Ảnh gốc iPhone: ${video.phoneAssetName}` : '',
+    video.syncedPhoneAlbums?.length > 0
+      ? `Album iPhone: ${video.syncedPhoneAlbums.join(', ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' • ')
 
   const scrubTimeLabel =
     scrubIndex !== null && video.duration > 0
@@ -254,7 +273,9 @@ export function VideoCard({
         data-video-id={video.id}
         className={`video-row ${isSelected ? 'is-selected' : ''} ${
           isFocused ? 'is-kbd-focused' : ''
-        } ${isDragOver ? 'is-drag-over' : ''} ${hasPopover ? 'has-open-popover' : ''}`}
+        } ${video.isVolumeOffline ? 'is-volume-offline' : ''} ${
+          isDragOver ? 'is-drag-over' : ''
+        } ${hasPopover ? 'has-open-popover' : ''}`}
         draggable={draggable && !editingTitle}
         onDragStart={(e) => onDragStart?.(e, video.id)}
         onDragOver={(e) => onDragOver?.(e, video.id)}
@@ -356,6 +377,14 @@ export function VideoCard({
                 {primaryCol.name}
                 {extraColCount > 0 ? ` +${extraColCount}` : ''}
               </button>
+            )}
+            {hasPhoneLink && (
+              <span className="badge-iphone-mini" title={phoneBadgeTooltip}>
+                <Icon name="smartphone" size={11} />
+                {video.syncedPhoneAlbums?.length > 0
+                  ? `${video.syncedPhoneAlbums.length} Album`
+                  : 'iPhone'}
+              </span>
             )}
 
             {activeCollectionId ? (
@@ -520,7 +549,9 @@ export function VideoCard({
       data-video-id={video.id}
       className={`video-card ${isSelected ? 'is-selected' : ''} ${
         isFocused ? 'is-kbd-focused' : ''
-      } ${isDragOver ? 'is-drag-over' : ''} ${hasPopover ? 'has-open-popover' : ''}`}
+      } ${video.isVolumeOffline ? 'is-volume-offline' : ''} ${
+        isDragOver ? 'is-drag-over' : ''
+      } ${hasPopover ? 'has-open-popover' : ''}`}
       draggable={draggable && !editingTitle}
       onDragStart={(e) => onDragStart?.(e, video.id)}
       onDragOver={(e) => onDragOver?.(e, video.id)}
@@ -580,6 +611,14 @@ export function VideoCard({
           </button>
           {resBadge && <span className="badge-res">{resBadge}</span>}
           {video.subtitleCount > 0 && <span className="badge-cc">CC</span>}
+          {video.isVolumeOffline && (
+            <span
+              className="badge-usb-offline"
+              title={`Cắm lại USB ${video.volumeLabel || video.volumeDriveLetter || ''} để phát video này`}
+            >
+              USB đã rút
+            </span>
+          )}
         </div>
 
         <div className="thumb-quick-actions" onClick={(e) => e.stopPropagation()}>
@@ -716,6 +755,14 @@ export function VideoCard({
           <span>{formatDateShort(video.recordedAt)}</span>
           <span>•</span>
           <span>{formatFileSize(video.fileSize)}</span>
+          {hasPhoneLink && (
+            <span className="badge-iphone-mini" title={phoneBadgeTooltip}>
+              <Icon name="smartphone" size={11} />
+              {video.syncedPhoneAlbums?.length > 0
+                ? `${video.syncedPhoneAlbums.length} Album`
+                : 'iPhone'}
+            </span>
+          )}
         </div>
 
         {activeCollectionId ? (
