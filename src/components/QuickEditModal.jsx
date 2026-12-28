@@ -17,10 +17,12 @@ function readFileAsDataUrl(file) {
 export function QuickEditModal({
   video,
   categories = [],
+  isRemoteClient = false,
   onClose,
   onSaved,
   onDeleted,
   onRequestPhoneAlbum,
+  onRequestTransferDrive,
   onCategoriesUpdated,
 }) {
   const titleInputRef = useRef(null)
@@ -481,6 +483,20 @@ export function QuickEditModal({
                   title="Đưa video này vào 1 hoặc nhiều Album trên iPhone Photos"
                 >
                   <Icon name="smartphone" size={14} /> Album iPhone
+                </button>
+              )}
+              {!isRemoteClient && onRequestTransferDrive && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    onClose()
+                    onRequestTransferDrive(video)
+                  }}
+                  disabled={saving}
+                  title="Di chuyển hoặc sao lưu video này sang bất kỳ ổ đĩa / USB nào"
+                >
+                  <Icon name="hardDrive" size={14} /> Chuyển ổ đĩa
                 </button>
               )}
             </div>

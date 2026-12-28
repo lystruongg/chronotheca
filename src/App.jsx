@@ -19,6 +19,7 @@ import { PhoneAlbumModal } from './components/PhoneAlbumModal'
 import { QuickEditModal } from './components/QuickEditModal'
 import { SeriesStackCard } from './components/SeriesStackCard'
 import { ShortcutsModal } from './components/ShortcutsModal'
+import { TransferToDriveModal } from './components/TransferToDriveModal'
 import { UploadModal } from './components/UploadModal'
 import { VideoCard } from './components/VideoCard'
 import { VideoPlayerModal } from './components/VideoPlayerModal'
@@ -114,6 +115,7 @@ export default function App() {
   const [phoneDeleteQueueCount, setPhoneDeleteQueueCount] = useState(0)
   const [phoneAlbumQueueCount, setPhoneAlbumQueueCount] = useState(0)
   const [phoneAlbumVideos, setPhoneAlbumVideos] = useState(null)
+  const [transferDriveState, setTransferDriveState] = useState(null) // { videos, onBeforeTransfer }
   const [mobileConnectTab, setMobileConnectTab] = useState('')
   const [loading, setLoading] = useState(true)
   const [serverError, setServerError] = useState('')
@@ -824,7 +826,8 @@ export default function App() {
         showCommandPalette ||
         showShortcuts ||
         showMobileConnect ||
-        phoneAlbumVideos
+        phoneAlbumVideos ||
+        transferDriveState
       ) {
         return
       }
@@ -964,6 +967,7 @@ export default function App() {
     notify,
     phoneAlbumVideos,
     quickEditVideo,
+    transferDriveState,
     selectedVideoIds.length,
     selectionMode,
     showCollectionModal,
@@ -2211,13 +2215,37 @@ export default function App() {
           if (msg) notify(msg)
         }}
         onRequestMove={handleBatchMove}
+        onRequestTransferDrive={() => {
+          const picked = displayedVideos.filter((v) => effectiveSelectedIds.includes(v.id))
+          if (picked.length > 0) {
+            if (miniSession && picked.some((v) => v.id === miniSession.video.id)) {
+              setMiniSession(null)
+            }
+            setTransferDriveState({ videos: picked })
+          }
+        }}
         onRequestRename={handleBatchRename}
         onRequestPhoneAlbum={() => {
           const picked = displayedVideos.filter((v) => effectiveSelectedIds.includes(v.id))
           if (picked.length > 0) setPhoneAlbumVideos(picked)
         }}
         onRequestDelete={handleBatchDelete}
+        isRemoteClient={isRemoteClient}
       />
+
+      {transferDriveState && (
+        <TransferToDriveModal
+          videos={transferDriveState.videos}
+          onBeforeTransfer={transferDriveState.onBeforeTransfer}
+          onClose={() => setTransferDriveState(null)}
+          onTransferred={(msg) => {
+            setTransferDriveState(null)
+            clearSelection()
+            refreshAll()
+            if (msg) notify(msg)
+          }}
+        />
+      )}
 
       {phoneAlbumVideos && (
         <PhoneAlbumModal
@@ -2284,10 +2312,17 @@ export default function App() {
         <QuickEditModal
           video={quickEditVideo}
           categories={categories}
+          isRemoteClient={isRemoteClient}
           onClose={() => setQuickEditVideo(null)}
           onCategoriesUpdated={(nextCats) => setCategories(nextCats)}
           onRequestPhoneAlbum={(vidObj) => {
             if (vidObj) setPhoneAlbumVideos([vidObj])
+          }}
+          onRequestTransferDrive={(vidObj) => {
+            if (vidObj) {
+              if (miniSession?.video?.id === vidObj.id) setMiniSession(null)
+              setTransferDriveState({ videos: [vidObj] })
+            }
           }}
           onSaved={(updated, msg) => {
             setVideos((prev) =>
@@ -2319,6 +2354,7 @@ export default function App() {
         <MobileConnectModal
           collections={collections}
           activeCollectionId={selectedCollectionId}
+          isRemoteClient={isRemoteClient}
           defaultTab={
             mobileConnectTab ||
             (phoneAlbumQueueCount > 0
@@ -2455,6 +2491,17 @@ export default function App() {
           onCollectionTagsChanged={(nextTags) => setCollectionTags(nextTags)}
           onRequestPhoneAlbum={(vidObj) => {
             if (vidObj) setPhoneAlbumVideos([vidObj])
+          }}
+          onRequestTransferDrive={(vidObj, releaseHandle) => {
+            if (vidObj) {
+              setTransferDriveState({
+                videos: [vidObj],
+                onBeforeTransfer: async () => {
+                  if (typeof releaseHandle === 'function') await releaseHandle()
+                  setActiveVideoId(null)
+                },
+              })
+            }
           }}
           onVideoDeleted={(deletedId, msg) => {
             setActiveVideoId(null)

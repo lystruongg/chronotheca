@@ -195,6 +195,12 @@ db.exec(`
     source TEXT NOT NULL DEFAULT 'iphone',
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  );
 `)
 
 // Safe schema migration for existing databases
@@ -499,4 +505,18 @@ export function hydrateVideoDetail(row, { collectionId = '' } = {}) {
     bookmarks,
     subtitles,
   }
+}
+
+export function getAppSetting(key, fallback = '') {
+  const row = db.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(String(key))
+  return row ? row.value : fallback
+}
+
+export function setAppSetting(key, value) {
+  const now = new Date().toISOString()
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(String(key), String(value ?? ''), now)
 }

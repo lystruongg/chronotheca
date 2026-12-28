@@ -18,6 +18,24 @@ export const api = {
     return requestJson('/api/health')
   },
 
+  getSettings() {
+    return requestJson('/api/settings')
+  },
+
+  updateSettings(payload) {
+    return requestJson('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  transferVideosToFolder(payload) {
+    return requestJson('/api/videos/transfer-to-folder', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
   getNetworkInfo() {
     return requestJson('/api/network/info')
   },

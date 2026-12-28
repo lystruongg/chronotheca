@@ -311,10 +311,49 @@ async function moveFileSafe(srcPath, destPath) {
 }
 
 /**
- * Moves a linked video file (and its matching sidecar .srt/.vtt/.nfo files) into `destFolderPath`.
- * Safely handles cross-drive moves (EXDEV), filename collisions, and LiveWatcher suppression.
+ * Computes destination directory (and creates organized subfolder if requested) inside an existing base folder.
  */
-export async function moveVideoFileToFolder({ videoRow, destFolderPath, liveWatcher }) {
+export async function resolveOrganizedDestDir(
+  baseDir,
+  organizeBy = 'flat',
+  { recordedAt = '', categoryName = '' } = {},
+) {
+  const resolvedBase = path.resolve(baseDir)
+  if (!fs.existsSync(resolvedBase)) {
+    throw new Error(`Thư mục đích không tồn tại: ${resolvedBase}`)
+  }
+  const st = await fsp.stat(resolvedBase)
+  if (!st.isDirectory()) {
+    throw new Error(`Đường dẫn đích không phải thư mục: ${resolvedBase}`)
+  }
+
+  let targetDir = resolvedBase
+  if (organizeBy === 'year_month') {
+    const parsed = recordedAt && !Number.isNaN(Date.parse(recordedAt)) ? new Date(recordedAt) : new Date()
+    const yyyy = String(parsed.getFullYear())
+    const mm = String(parsed.getMonth() + 1).padStart(2, '0')
+    targetDir = path.join(resolvedBase, yyyy, mm)
+  } else if (organizeBy === 'category') {
+    const catLeaf = sanitizeFolderName(categoryName) || 'Khác'
+    targetDir = path.join(resolvedBase, catLeaf)
+  }
+
+  if (targetDir !== resolvedBase) {
+    await fsp.mkdir(targetDir, { recursive: true })
+  }
+  return targetDir
+}
+
+/**
+ * Moves a video file (and its matching sidecar .srt/.vtt/.nfo files) into `destFolderPath`.
+ * Safely handles cross-drive moves (EXDEV), UUID->clean filename restoration, collisions, and LiveWatcher suppression.
+ */
+export async function moveVideoFileToFolder({
+  videoRow,
+  destFolderPath,
+  preferredFilename = '',
+  liveWatcher,
+}) {
   const srcPath = videoRow.storage_path ? path.resolve(videoRow.storage_path) : ''
   const resolvedDestDir = path.resolve(destFolderPath)
 
@@ -330,7 +369,15 @@ export async function moveVideoFileToFolder({ videoRow, destFolderPath, liveWatc
     return { moved: false, skippedReason: 'already-in-dest', newPath: srcPath }
   }
 
-  const destPath = getUniqueDestPath(resolvedDestDir, path.basename(srcPath))
+  const desiredName = preferredFilename
+    ? path.basename(preferredFilename)
+    : videoRow.filename
+      ? path.basename(videoRow.filename)
+      : path.basename(srcPath)
+  const srcExt = path.extname(srcPath)
+  const finalBase = path.extname(desiredName) ? desiredName : `${desiredName}${srcExt}`
+
+  const destPath = getUniqueDestPath(resolvedDestDir, finalBase)
   liveWatcher?.suppressTemporarily(srcPath, 7000)
   liveWatcher?.suppressTemporarily(destPath, 7000)
 
@@ -364,5 +411,70 @@ export async function moveVideoFileToFolder({ videoRow, destFolderPath, liveWatc
     newFilename: path.basename(destPath),
     crossDrive,
     sidecarsMoved,
+  }
+}
+
+/**
+ * Copies a video file (and its matching sidecars) as a backup into `destFolderPath` without altering the source.
+ */
+export async function copyVideoFileToFolder({
+  videoRow,
+  destFolderPath,
+  preferredFilename = '',
+  liveWatcher,
+}) {
+  const srcPath = videoRow.storage_path ? path.resolve(videoRow.storage_path) : ''
+  const resolvedDestDir = path.resolve(destFolderPath)
+
+  if (!srcPath || !fs.existsSync(srcPath)) {
+    return { copied: false, skippedReason: 'missing-source' }
+  }
+  if (!fs.existsSync(resolvedDestDir)) {
+    throw new Error(`Thư mục đích không tồn tại: ${resolvedDestDir}`)
+  }
+
+  const desiredName = preferredFilename
+    ? path.basename(preferredFilename)
+    : videoRow.filename
+      ? path.basename(videoRow.filename)
+      : path.basename(srcPath)
+  const srcExt = path.extname(srcPath)
+  const finalBase = path.extname(desiredName) ? desiredName : `${desiredName}${srcExt}`
+
+  const destPath = getUniqueDestPath(resolvedDestDir, finalBase)
+  liveWatcher?.suppressTemporarily(destPath, 7000)
+
+  const srcStat = await fsp.stat(srcPath)
+  await fsp.copyFile(srcPath, destPath)
+  const dstStat = await fsp.stat(destPath)
+  if (dstStat.size !== srcStat.size) {
+    await fsp.rm(destPath, { force: true }).catch(() => {})
+    throw new Error('Kiểm tra dung lượng sau khi sao lưu không khớp')
+  }
+
+  let sidecarsCopied = 0
+  const srcParsed = path.parse(srcPath)
+  const dstParsed = path.parse(destPath)
+  for (const ext of SIDECAR_EXTENSIONS) {
+    const sideSrc = path.join(srcParsed.dir, `${srcParsed.name}${ext}`)
+    if (fs.existsSync(sideSrc)) {
+      const sideDst = path.join(dstParsed.dir, `${dstParsed.name}${ext}`)
+      if (!fs.existsSync(sideDst)) {
+        try {
+          await fsp.copyFile(sideSrc, sideDst)
+          sidecarsCopied += 1
+        } catch {
+          // Best-effort sidecar copy
+        }
+      }
+    }
+  }
+
+  return {
+    copied: true,
+    srcPath,
+    destPath,
+    destFilename: path.basename(destPath),
+    sidecarsCopied,
   }
 }

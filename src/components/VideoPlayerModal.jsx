@@ -29,6 +29,7 @@ export function VideoPlayerModal({
   onCategoriesUpdated,
   onCollectionTagsChanged,
   onRequestPhoneAlbum,
+  onRequestTransferDrive,
   onVideoDeleted,
 }) {
   const videoRef = useRef(null)
@@ -1237,6 +1238,16 @@ export function VideoPlayerModal({
                             }}
                           >
                             <Icon name="folderOpen" size={14} /> Mở thư mục
+                          </button>
+                        )}
+                        {!isRemoteClient && onRequestTransferDrive && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            title="Di chuyển hoặc sao lưu video này sang bất kỳ ổ đĩa / USB nào"
+                            onClick={() => onRequestTransferDrive(detail, releaseVideoHandle)}
+                          >
+                            <Icon name="hardDrive" size={14} /> Lưu sang ổ đĩa
                           </button>
                         )}
                         <button

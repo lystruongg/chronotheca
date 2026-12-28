@@ -5367,6 +5367,36 @@
   min-width: 224px;
 }
 
+.drive-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.drive-picker-row .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.drive-preview-path {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drive-preview-path code {
+  font-family: var(--font-mono);
+  color: var(--rose-bright);
+  font-weight: 600;
+}
+
 /* Touch devices (iPhone/iPad/Android): keep card quick actions accessible without mouse hover */
 @media (hover: none) and (pointer: coarse) {
   .video-card .thumb-quick-actions {

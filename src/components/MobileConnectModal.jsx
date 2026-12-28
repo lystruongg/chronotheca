@@ -7,6 +7,7 @@ export function MobileConnectModal({
   collections = [],
   activeCollectionId = '',
   defaultTab = 'qr',
+  isRemoteClient = false,
   onQueueChanged,
   onAlbumQueueChanged,
   onClose,
@@ -23,6 +24,9 @@ export function MobileConnectModal({
   const [albumItemsCount, setAlbumItemsCount] = useState(0)
   const [phoneAlbums, setPhoneAlbums] = useState([])
   const [loadingAlbumQueue, setLoadingAlbumQueue] = useState(true)
+  const [defaultIphoneDir, setDefaultIphoneDir] = useState('')
+  const [defaultIphoneOrganize, setDefaultIphoneOrganize] = useState('flat')
+  const [savingDefaultDir, setSavingDefaultDir] = useState(false)
 
   const loadDeleteQueue = useCallback(async () => {
     try {
@@ -97,10 +101,58 @@ export function MobileConnectModal({
         if (!cancelled) setLoadingAlbumQueue(false)
       })
 
+    api
+      .getSettings()
+      .then((res) => {
+        if (cancelled) return
+        const s = res.settings || {}
+        setDefaultIphoneDir(s.iphoneDefaultDestDir || '')
+        setDefaultIphoneOrganize(s.iphoneDefaultOrganize || 'flat')
+      })
+      .catch(() => {})
+
     return () => {
       cancelled = true
     }
   }, [onQueueChanged, onAlbumQueueChanged])
+
+  const handlePickDefaultIphoneDir = async () => {
+    setSavingDefaultDir(true)
+    setError('')
+    try {
+      const picked = await api.pickNativeFolder({ initialDir: defaultIphoneDir || '' })
+      if (!picked.cancelled && picked.folderPath) {
+        const res = await api.updateSettings({ iphoneDefaultDestDir: picked.folderPath })
+        setDefaultIphoneDir(res.settings?.iphoneDefaultDestDir || picked.folderPath)
+      }
+    } catch (err) {
+      setError(err.message || 'Không thể lưu thư mục đích mặc định')
+    } finally {
+      setSavingDefaultDir(false)
+    }
+  }
+
+  const handleClearDefaultIphoneDir = async () => {
+    setSavingDefaultDir(true)
+    setError('')
+    try {
+      await api.updateSettings({ iphoneDefaultDestDir: '' })
+      setDefaultIphoneDir('')
+    } catch (err) {
+      setError(err.message || 'Không thể gỡ thư mục mặc định')
+    } finally {
+      setSavingDefaultDir(false)
+    }
+  }
+
+  const handleChangeDefaultOrganize = async (nextOrg) => {
+    setDefaultIphoneOrganize(nextOrg)
+    try {
+      await api.updateSettings({ iphoneDefaultOrganize: nextOrg })
+    } catch {
+      // ignore
+    }
+  }
 
   // Real-time SSE updates inside MobileConnectModal so queues & iPhone albums update live without reopening
   useEffect(() => {
@@ -352,6 +404,73 @@ export function MobileConnectModal({
             <p className="muted-note" style={{ fontSize: 12.5 }}>
               Gửi <strong>nhiều video cùng lúc (10–50 clip)</strong> từ app <strong>Ảnh (Photos)</strong> sang laptop qua Wi-Fi — <strong>0 hộp thoại xác nhận, tự chống trùng lặp</strong> theo mã vân tay + mã ảnh gốc iPhone.
             </p>
+
+            <div className="phone-queue-box">
+              <div className="phone-queue-head">
+                <strong>Thư mục lưu mặc định cho clip từ iPhone</strong>
+                {!isRemoteClient && (
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-rose btn-xs"
+                      disabled={savingDefaultDir}
+                      onClick={handlePickDefaultIphoneDir}
+                    >
+                      <Icon name="folderOpen" size={12} />
+                      {defaultIphoneDir ? 'Đổi thư mục...' : 'Chọn ổ đĩa...'}
+                    </button>
+                    {defaultIphoneDir && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        disabled={savingDefaultDir}
+                        onClick={handleClearDefaultIphoneDir}
+                        title="Quay lại lưu mặc định vào data/videos"
+                      >
+                        Gỡ
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+              {defaultIphoneDir ? (
+                <>
+                  <div className="drive-preview-path" style={{ marginTop: 0 }}>
+                    <code>{defaultIphoneDir}</code>
+                  </div>
+                  <div className="col-cover-tabs">
+                    <button
+                      type="button"
+                      className={`cat-picker-seg ${defaultIphoneOrganize === 'flat' ? 'is-active' : ''}`}
+                      onClick={() => handleChangeDefaultOrganize('flat')}
+                    >
+                      Để phẳng
+                    </button>
+                    <button
+                      type="button"
+                      className={`cat-picker-seg ${defaultIphoneOrganize === 'year_month' ? 'is-active' : ''}`}
+                      onClick={() => handleChangeDefaultOrganize('year_month')}
+                    >
+                      Năm / Tháng
+                    </button>
+                    <button
+                      type="button"
+                      className={`cat-picker-seg ${defaultIphoneOrganize === 'category' ? 'is-active' : ''}`}
+                      onClick={() => handleChangeDefaultOrganize('category')}
+                    >
+                      Theo Loại hình
+                    </button>
+                  </div>
+                  <p className="muted-note" style={{ fontSize: 11.5, margin: 0 }}>
+                    Clip gửi vào Thư viện chung sẽ lưu thẳng sang thư mục này (<strong>0 byte vào ổ C</strong>). Nếu gửi vào Bộ sưu tập đã gắn thư mục riêng thì ưu tiên thư mục của Bộ sưu tập đó.
+                  </p>
+                </>
+              ) : (
+                <p className="muted-note" style={{ fontSize: 11.5, margin: 0 }}>
+                  Hiện đang dùng kho nội bộ <code>data/videos</code> khi gửi vào Thư viện chung. Bấm <strong>Chọn ổ đĩa...</strong> (trên laptop) để trỏ thẳng sang ổ <code>D:\</code>, <code>E:\</code> hoặc USB rời!
+                </p>
+              )}
+            </div>
 
             {collections.length > 0 && (
               <label className="field-label">

@@ -11,18 +11,22 @@ import {
   THUMBS_DIR,
   VIDEOS_DIR,
   db,
+  getAppSetting,
   getCategoryById,
   getVideoCollectionTags,
   hydrateVideo,
   hydrateVideoDetail,
   listAllCategories,
+  setAppSetting,
 } from './db.js'
 import { inferCategoryFromPath, inferSeriesFromFilename } from './categories.js'
 import { syncMetadataToOriginalFile } from './fileSync.js'
 import {
+  copyVideoFileToFolder,
   isProtectedSystemFolder,
   moveVideoFileToFolder,
   renameCollectionFolderOnDisk,
+  resolveOrganizedDestDir,
 } from './folderSync.js'
 import {
   computeFastFileHash,
@@ -586,6 +590,55 @@ function listCollectionTagsWithCounts(collectionId) {
     .all(collectionId)
 }
 
+function getParsedAppSettings() {
+  const iphoneDefaultDestDir = getAppSetting('iphone_default_dest_dir', '').trim()
+  const iphoneDefaultOrganize = getAppSetting('iphone_default_organize', 'flat') || 'flat'
+  let recentArchiveDirs = []
+  try {
+    const parsed = JSON.parse(getAppSetting('recent_archive_dirs', '[]') || '[]')
+    if (Array.isArray(parsed)) {
+      recentArchiveDirs = parsed.filter((d) => typeof d === 'string' && d.trim())
+    }
+  } catch {
+    recentArchiveDirs = []
+  }
+  return {
+    iphoneDefaultDestDir,
+    iphoneDefaultDestExists: Boolean(iphoneDefaultDestDir && fs.existsSync(iphoneDefaultDestDir)),
+    iphoneDefaultOrganize: ['flat', 'year_month', 'category'].includes(iphoneDefaultOrganize)
+      ? iphoneDefaultOrganize
+      : 'flat',
+    recentArchiveDirs,
+  }
+}
+
+function recordRecentArchiveDir(dirPath) {
+  const resolved = path.resolve(dirPath)
+  const { recentArchiveDirs } = getParsedAppSettings()
+  const next = [
+    resolved,
+    ...recentArchiveDirs.filter((d) => d.toLowerCase() !== resolved.toLowerCase()),
+  ].slice(0, 6)
+  setAppSetting('recent_archive_dirs', JSON.stringify(next))
+  return next
+}
+
+async function resolveDefaultIphoneDest({ recordedAt = '', categoryName = '' } = {}) {
+  const settings = getParsedAppSettings()
+  if (!settings.iphoneDefaultDestDir || !fs.existsSync(settings.iphoneDefaultDestDir)) {
+    return ''
+  }
+  try {
+    return await resolveOrganizedDestDir(
+      settings.iphoneDefaultDestDir,
+      settings.iphoneDefaultOrganize,
+      { recordedAt, categoryName },
+    )
+  } catch {
+    return ''
+  }
+}
+
 async function handleUploadVideo(req, res, url) {
   const rawName = decodeURIComponent(
     req.headers['x-file-name'] || url.searchParams.get('filename') || 'video.mp4',
@@ -617,6 +670,10 @@ async function handleUploadVideo(req, res, url) {
     if (colRow?.linked_folder_path && fs.existsSync(colRow.linked_folder_path)) {
       targetDestDir = path.resolve(colRow.linked_folder_path)
     }
+  }
+  if (!targetDestDir) {
+    const fallbackCat = getCategoryById(inferCategoryFromPath(filename)).name
+    targetDestDir = await resolveDefaultIphoneDest({ categoryName: fallbackCat })
   }
 
   let storedFilePath
@@ -857,6 +914,9 @@ async function handleMobileShortcutUpload(req, res, url) {
       targetDestDir = path.resolve(explicitDestDir)
     } else if (targetCol?.linked_folder_path && fs.existsSync(targetCol.linked_folder_path)) {
       targetDestDir = path.resolve(targetCol.linked_folder_path)
+    } else {
+      const inferredCatName = getCategoryById(inferCategoryFromPath(filename)).name
+      targetDestDir = await resolveDefaultIphoneDest({ categoryName: inferredCatName })
     }
 
     const videoId = crypto.randomUUID()
@@ -1887,6 +1947,186 @@ async function handleRequest(req, res) {
       phoneDeleteQueueCount,
       phoneAlbumQueueCount,
       stats: getLibraryStats(),
+    })
+    return
+  }
+
+  // Persistent App Settings (e.g. default destination drive/folder for incoming iPhone videos)
+  if (pathname === '/api/settings' && method === 'GET') {
+    sendJson(res, 200, { settings: getParsedAppSettings() })
+    return
+  }
+
+  if (pathname === '/api/settings' && method === 'PATCH') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+
+    if (typeof body.iphoneDefaultDestDir === 'string') {
+      const rawDir = body.iphoneDefaultDestDir.trim()
+      if (rawDir) {
+        const resolved = path.resolve(rawDir)
+        let st
+        try {
+          st = await fsp.stat(resolved)
+        } catch {
+          sendError(res, 400, `Không tìm thấy thư mục trên máy tính: ${resolved}`)
+          return
+        }
+        if (!st.isDirectory()) {
+          sendError(res, 400, 'Đường dẫn đích phải là một thư mục hợp lệ')
+          return
+        }
+        setAppSetting('iphone_default_dest_dir', resolved)
+        recordRecentArchiveDir(resolved)
+      } else {
+        setAppSetting('iphone_default_dest_dir', '')
+      }
+    }
+
+    if (typeof body.iphoneDefaultOrganize === 'string') {
+      const org = ['flat', 'year_month', 'category'].includes(body.iphoneDefaultOrganize)
+        ? body.iphoneDefaultOrganize
+        : 'flat'
+      setAppSetting('iphone_default_organize', org)
+    }
+
+    const settings = getParsedAppSettings()
+    broadcastEvent({ type: 'settings-updated' })
+    sendJson(res, 200, { ok: true, settings })
+    return
+  }
+
+  // Transfer (Move & Relink) or Backup Copy 1..N videos to ANY arbitrary drive/folder (D:, E:, USB G:, NAS...)
+  if (pathname === '/api/videos/transfer-to-folder' && method === 'POST') {
+    let body
+    try {
+      body = await readJsonBody(req)
+    } catch (err) {
+      sendError(res, 400, err.message)
+      return
+    }
+
+    const videoIds = Array.isArray(body.videoIds)
+      ? [...new Set(body.videoIds.map((v) => String(v || '').trim()).filter(Boolean))]
+      : []
+    const rawDestDir = String(body.destDir || '').trim()
+    const mode = body.mode === 'copy' ? 'copy' : 'move'
+    const organizeBy = ['flat', 'year_month', 'category'].includes(body.organizeBy)
+      ? body.organizeBy
+      : 'flat'
+
+    if (videoIds.length === 0) {
+      sendError(res, 400, 'Vui lòng chọn ít nhất 1 video')
+      return
+    }
+    if (!rawDestDir) {
+      sendError(res, 400, 'Vui lòng chọn thư mục đích trên ổ đĩa')
+      return
+    }
+
+    const resolvedBaseDest = path.resolve(rawDestDir)
+    let baseStat
+    try {
+      baseStat = await fsp.stat(resolvedBaseDest)
+    } catch {
+      sendError(res, 400, `Không tìm thấy thư mục đích: ${resolvedBaseDest}`)
+      return
+    }
+    if (!baseStat.isDirectory()) {
+      sendError(res, 400, 'Đường dẫn đích không phải là thư mục')
+      return
+    }
+
+    const now = new Date().toISOString()
+    let transferredCount = 0
+    let skippedAlreadyInPlace = 0
+    let sidecarsTransferred = 0
+    let freedBytes = 0
+    const failed = []
+
+    const updateMovedStmt = db.prepare(
+      `UPDATE videos
+       SET storage_path = ?, filename = ?, source_type = 'linked',
+           volume_serial = ?, volume_rel_path = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+
+    for (const vid of videoIds) {
+      const row = db.prepare(`SELECT * FROM videos WHERE id = ?`).get(vid)
+      if (!row) continue
+      const catName = getCategoryById(row.category_id || 'other').name
+
+      try {
+        const finalDestDir = await resolveOrganizedDestDir(resolvedBaseDest, organizeBy, {
+          recordedAt: row.recorded_at,
+          categoryName: catName,
+        })
+
+        if (mode === 'copy') {
+          const resCopy = await copyVideoFileToFolder({
+            videoRow: row,
+            destFolderPath: finalDestDir,
+            preferredFilename: row.filename || '',
+            liveWatcher,
+          })
+          if (resCopy.copied) {
+            transferredCount += 1
+            sidecarsTransferred += resCopy.sidecarsCopied || 0
+          } else {
+            failed.push({ id: vid, title: row.title, error: 'Không tìm thấy tệp gốc để sao lưu' })
+          }
+        } else {
+          const resMove = await moveVideoFileToFolder({
+            videoRow: row,
+            destFolderPath: finalDestDir,
+            preferredFilename: row.filename || '',
+            liveWatcher,
+          })
+          if (resMove.moved) {
+            const volInfo = volumeMonitor.getVolumeInfoForPath(resMove.newPath)
+            updateMovedStmt.run(
+              resMove.newPath,
+              resMove.newFilename,
+              volInfo.volumeSerial,
+              volInfo.volumeRelPath,
+              now,
+              vid,
+            )
+            transferredCount += 1
+            sidecarsTransferred += resMove.sidecarsMoved || 0
+            freedBytes += Number(row.file_size) || 0
+          } else if (resMove.skippedReason === 'already-in-dest') {
+            skippedAlreadyInPlace += 1
+          } else {
+            failed.push({ id: vid, title: row.title, error: 'Không tìm thấy tệp gốc trên ổ đĩa' })
+          }
+        }
+      } catch (err) {
+        failed.push({ id: vid, title: row.title, error: err.message || 'Chuyển tệp thất bại' })
+      }
+    }
+
+    const recentArchiveDirs = recordRecentArchiveDir(resolvedBaseDest)
+    if (mode === 'move' && transferredCount > 0) {
+      broadcastEvent({ type: 'video-updated', count: transferredCount })
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      mode,
+      organizeBy,
+      destDir: resolvedBaseDest,
+      transferredCount,
+      skippedAlreadyInPlace,
+      sidecarsTransferred,
+      freedBytes,
+      failed,
+      recentArchiveDirs,
     })
     return
   }

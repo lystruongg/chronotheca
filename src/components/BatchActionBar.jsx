@@ -15,9 +15,11 @@ export function BatchActionBar({
   onDone,
   onCategoriesUpdated,
   onRequestMove,
+  onRequestTransferDrive,
   onRequestRename,
   onRequestPhoneAlbum,
   onRequestDelete,
+  isRemoteClient = false,
 }) {
   const barRef = useRef(null)
   const [openMenu, setOpenMenu] = useState('') // '' | 'collection' | 'category' | 'series'
@@ -322,6 +324,20 @@ export function BatchActionBar({
           {openMenu === 'more' && (
             <div className="quick-popover batch-popover-up batch-more-popover">
               <div className="quick-popover-list">
+                {!isRemoteClient && onRequestTransferDrive && (
+                  <button
+                    type="button"
+                    className="quick-popover-item"
+                    disabled={busy}
+                    onClick={() => {
+                      setOpenMenu('')
+                      onRequestTransferDrive()
+                    }}
+                  >
+                    <Icon name="hardDrive" size={14} />
+                    <span>Lưu / Chuyển sang ổ đĩa...</span>
+                  </button>
+                )}
                 {collections.length > 0 && (
                   <button
                     type="button"
