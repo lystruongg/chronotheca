@@ -1,35 +1,59 @@
 # Chronotheca
 
-**Chronotheca** là hệ thống lưu trữ, quản lý và trình phát video cá nhân (self-hosted) với giao diện **Pastel Rose** (*Rose Pearl* sáng thanh lịch & *Velvet Rose* tối điện ảnh), hỗ trợ ghi trực tiếp chi tiết vào tệp gốc, tổ chức theo dòng thời gian (*Timeline*) và hệ thống tag 2 tầng độc lập cho từng bộ sưu tập.
+**Chronotheca** là hệ thống lưu trữ, phân loại và trình phát video cục bộ (self-hosted, local-first) với giao diện **Pastel Rose** (*Rose Pearl* sáng thanh lịch & *Velvet Rose* tối điện ảnh), liên kết trực tiếp tệp gốc trên máy tính / ổ đĩa ngoài / USB rời và đồng bộ 2 chiều với **iPhone Photos** qua Wi-Fi LAN.
+
+> Xem hướng dẫn thao tác chi tiết từng tính năng tại **[chronotheca-user-guide.md](./chronotheca-user-guide.md)**.
+
+---
 
 ## Tính năng nổi bật
 
-- **Giao diện Pastel Rose (Rose Pearl & Velvet Rose)**:
-  - Mặc định sáng hồng phấn nhẹ dịu (*Rose Pearl*), có nút chuyển nhanh sang chế độ tối (*Velvet Rose*) ở góc trên bên phải.
-  - Sân khấu phát video luôn dùng nền *Velvet Plum* tối sâu để tôn màu khung hình.
-- **Chỉnh sửa chi tiết & Lưu trực tiếp vào tệp gốc**:
-  - Sửa `Tiêu đề`, `Tác giả/Nguồn`, `Mô tả`, `Thẻ chung`, `Ngày ghi` và ghi trực tiếp vào tệp video gốc không làm giảm chất lượng:
-    - Tự dùng **FFmpeg stream-copy** nếu máy có cài FFmpeg.
-    - Tích hợp sẵn bộ ghi nguyên bản **ISO-BMFF MP4/MOV (`mp4-native`)** bằng Node thuần (giữ nguyên offset `mdat`, hiển thị được ngay trong Windows File Explorer / VLC).
-    - Tự xuất tệp `.nfo` đi kèm cho các định dạng khác khi chưa có FFmpeg, kèm tùy chọn **đồng bộ đổi tên tệp gốc**.
-- **Thêm vào Bộ sưu tập nhanh & Hệ thống Tag 2 tầng độc lập**:
-  - Nút **Thêm vào bộ sưu tập nhanh** ngay trên từng thẻ (Grid) và dòng (List), cho phép tích chọn nhiều bộ sưu tập hoặc tạo mới tại chỗ.
-  - **Tag riêng trong từng Bộ sưu tập**: mỗi bộ sưu tập có bộ danh mục tag màu pastel riêng; mỗi video trong bộ sưu tập gắn được **nhiều tag** hoàn toàn độc lập với bộ sưu tập khác, kèm thanh lọc nhiều tag theo chế độ **Khớp tất cả (AND)** hoặc **Khớp bất kỳ (OR)** và kéo thả đổi thứ tự phát.
-- **Trình phát Cinema Player & Mini-Player**:
-  - Truyền phát chuẩn **HTTP 206 Byte-Range Streaming**, storyboard preview trên thanh tua, mốc thời gian (*Bookmarks*), phụ đề `.srt`/`.vtt`, **đặt khung hình đang xem làm ảnh bìa** (phím `S`), **chụp ảnh PNG**, và **thu nhỏ thành Mini-Player** nổi để tiếp tục duyệt thư viện.
-- **Chọn hàng loạt & Sao lưu**:
-  - Chế độ **Chọn nhiều** để thêm vào bộ sưu tập hoặc xóa hàng loạt, cộng nút tải bản sao lưu metadata `.json`.
+- **Giao diện Pastel Rose (*Rose Pearl* & *Velvet Rose*) & Responsive Mobile PWA**:
+  - Hỗ trợ đầy đủ trên Desktop (Sidebar thu gọn, Command Palette `Ctrl + K`, phím tắt điều hướng) và iPhone/Android qua Safari (Add to Home Screen).
+- **Liên kết trực tiếp tệp gốc (Zero-Copy) & Theo dõi File Explorer thời gian thực**:
+  - Chọn tệp trực tiếp từ `Downloads`, `D:\`, `E:\`, USB rời hoặc quét nguyên thư mục — **không sao chép tốn ổ C**.
+  - Tự động phát hiện khi đổi tên tệp hoặc thêm video mới trong File Explorer qua **Live Watcher (SSE)**.
+- **Phân loại 3 tầng gọn gàng (Hỗ trợ 100+ loại hình)**:
+  - **Bộ sưu tập (Collection):** Ảnh bìa ghép 4 khung tự động hoặc chọn ảnh bìa riêng (từ thư viện, từ máy, dán link, tìm online), kéo thả đổi thứ tự phát và **Tag phụ riêng** cho từng bộ.
+  - **Loại hình (Category):** Thanh lọc 1 hàng gọn gàng kèm hộp tìm kiếm & tạo mới ngay trên từng video.
+  - **Series & Thẻ mở rộng (`#tag`):** Tự gom các tập cùng Series và bấm lọc tức thì trên mọi thẻ.
+- **Chỉnh sửa chi tiết, Lưu xuống tệp gốc & Tra cứu Online**:
+  - Nhấp đúp tiêu đề ngoài danh sách để đổi tên nhanh; sửa hàng loạt theo mẫu (`Tập {nn}`).
+  - Ghi metadata trực tiếp vào tệp MP4/MOV nguyên bản (`mp4-native` / FFmpeg stream-copy) và đồng bộ đổi tên tệp vật lý.
+  - Tích hợp **Tìm thông tin & ảnh bìa online** (Wikipedia, TVMaze, iTunes, YouTube).
+- **Quản lý Đa Ổ Đĩa, Đồng bộ Thư mục & USB Rời Thông Minh**:
+  - Đổi tên Bộ sưu tập kèm đổi tên thư mục gốc trên ổ đĩa; di chuyển video + phụ đề `.srt/.vtt/.nfo` xuyên ổ đĩa (`EXDEV`).
+  - **Lưu / Chuyển bất kỳ video nào sang ổ đĩa khác** theo chế độ **Di chuyển & liên kết (`Move`)** hoặc **Sao lưu dự phòng (`Copy`)**, tự chia thư mục con theo *Để phẳng*, *Năm / Tháng* hoặc *Loại hình*.
+  - **USB Rời Hot-Plug (`Volume Serial Number`):** Rút USB tự tạm ẩn video và bảo toàn 100% metadata; cắm lại tự khôi phục kể cả khi đổi ký tự ổ (`G:` → `H:`).
+- **Đồng bộ 2 chiều với iPhone Photos (Wi-Fi LAN + Phím tắt iOS)**:
+  - Quét mã QR mở Web App trên Safari; cài **Thư mục lưu mặc định** (ổ `D:\`, `E:\`, USB) để clip từ iPhone không tốn ổ C.
+  - Gửi hàng loạt nhiều video hoặc **nguyên 1 Album** từ iPhone lên Chronotheca (0 popup, tự chống trùng lặp).
+  - Xóa an toàn: mặc định chỉ gỡ khỏi Chronotheca (giữ trên iPhone), hoặc tích chọn **Xóa trên iPhone** để dọn cả loạt trong 1 lần xác nhận.
+  - **Đưa bất kỳ video nào vào 1 hoặc nhiều Album thật trên iPhone Photos** (chọn 1 chạm từ danh sách Album đồng bộ từ iPhone, chống trùng lặp 2 tầng, 0 nhân đôi dung lượng).
+- **Quét Trùng Lặp Đa Tầng & Trình Phát Cinema Player**:
+  - Quét trùng theo `SHA-256`, mã ảnh gốc iPhone, cùng nội dung/thời lượng, cùng dung lượng; tự gợi ý giữ bản chất lượng cao nhất & gộp metadata trước khi dọn.
+  - Truyền phát **HTTP 206 Byte-Range**, Storyboard preview trên thanh tua, Bookmarks, phụ đề `.srt/.vtt`, Picture-in-Picture và **Mini-Player**.
+
+---
 
 ## Khởi chạy
 
-Yêu cầu: **Node.js >= 22.5** (dùng `node:sqlite` tích hợp sẵn).
+Yêu cầu: **Node.js >= 22.5** (sử dụng `node:sqlite` tích hợp sẵn, không cần cài database ngoài).
 
 ```bash
-# Chạy chế độ phát triển (khởi động đồng thời API/Streaming server + Vite frontend)
+# Cài dependencies (lần đầu)
+npm install
+
+# Chạy chế độ phát triển (tự khởi động Backend API + Live Reload + Vite Frontend hỗ trợ Wi-Fi LAN)
 npm run dev
 
-# Hoặc build và chạy bản hoàn chỉnh trên 1 cổng duy nhất (http://127.0.0.1:3456)
+# Hoặc build và chạy bản production trên 1 cổng duy nhất (http://0.0.0.0:3456)
+npm run build
 npm run start
 ```
 
-> Lưu ý: Nếu bạn đang chạy sẵn máy chủ `npm run dev` từ trước khi cập nhật, hãy khởi động lại terminal (`Ctrl + C` rồi chạy lại `npm run dev`) để máy chủ backend nạp các API mới nhất.
+---
+
+## Tài liệu chi tiết
+
+- **[chronotheca-user-guide.md](./chronotheca-user-guide.md)**: Hướng dẫn sử dụng đầy đủ 8 nhóm tính năng, cách cấu hình đồng bộ iPhone và bảng phím tắt.
